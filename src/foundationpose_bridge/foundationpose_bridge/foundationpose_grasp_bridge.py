@@ -46,19 +46,44 @@ OBJ_CONFIGS = {
 }
 
 class FoundationPoseGraspBridge(Node):
+
+    def _ensure_pose(self, maybe_pose) -> Pose:
+        from geometry_msgs.msg import Pose, PoseStamped
+        # handle None gracefully
+        if maybe_pose is None:
+            self.get_logger().warn("_ensure_pose: got None, returning default Pose")
+            return Pose()
+        # if it's PoseStamped or Pose as expected
+        if isinstance(maybe_pose, PoseStamped):
+            return maybe_pose.pose
+        if isinstance(maybe_pose, Pose):
+            return maybe_pose
+        # attempt duck-typing: has .pose attribute
+        if hasattr(maybe_pose, 'pose'):
+            try:
+                return maybe_pose.pose
+            except Exception:
+                pass
+        # attempt conversion from mapping-like object
+        try:
+            if isinstance(maybe_pose, dict):
+                p = Pose()
+                p.position.x = float(maybe_pose.get('position', {}).get('x', 0.0))
+                p.position.y = float(maybe_pose.get('position', {}).get('y', 0.0))
+                p.position.z = float(maybe_pose.get('position', {}).get('z', 0.0))
+                # ignore orientation unless present
+                return p
+        except Exception:
+            pass
+        self.get_logger().error(f"_ensure_pose: unexpected type {type(maybe_pose)}")
+        raise TypeError(f"Expected Pose or PoseStamped, got {type(maybe_pose)}")
+
+
     def __init__(self):
         super().__init__('foundationpose_grasp_bridge')
         self.get_logger().info("🚀 Initializing FoundationPose Grasp Bridge...")
 
 
-    def _ensure_pose(self, maybe_pose) -> Pose:
-        """Return a geometry_msgs.msg.Pose given a Pose or PoseStamped; raise on unexpected type."""
-        if isinstance(maybe_pose, PoseStamped):
-            return maybe_pose.pose
-        if isinstance(maybe_pose, Pose):
-            return maybe_pose
-        self.get_logger().error(f"_ensure_pose: unexpected type {type(maybe_pose)}")
-        raise TypeError(f"Expected Pose or PoseStamped, got {type(maybe_pose)}")
 
 
         # Declare and get parameters
@@ -77,9 +102,7 @@ class FoundationPoseGraspBridge(Node):
         self.state_lock = Lock()
         self.target_grasp_pose = None
 
-
-
-        # Create clients and actions
+        # Create clients and actions (no blocking waits here)
         self.get_logger().info("Connecting to xArm services and actions...")
         self.motion_enable_client = self.create_client(SetInt16ById, "/xarm/motion_enable")
         self.set_mode_client = self.create_client(SetInt16, "/xarm/set_mode")
@@ -87,45 +110,91 @@ class FoundationPoseGraspBridge(Node):
         self.move_line_client = self.create_client(MoveCartesian, "/xarm/set_position")
         self.gripper_action_client = ActionClient(self, GripperCommand, '/xarm_gripper/gripper_action')
 
-        # Create subscriptions
+        # Log that clients were created so you can see progress in logs
+        self.get_logger().debug("Created xArm clients and action client (not waiting for servers)")
+
+        # Create subscriptions (use helper to bind object_id to avoid late-binding lambda bug)
         self.create_subscription(RobotMsg, '/xarm/robot_states', self.robot_state_callback, 10)
+
+        def _make_pose_cb(obj_id):
+            return lambda msg, obj_id=obj_id: self.pose_callback(msg, obj_id)
+
         for i, topic in enumerate(self.foundationpose_topics):
             object_id = i + 1
-            self.create_subscription(
-                PoseStamped, topic,
-                lambda msg, obj_id=object_id: self.pose_callback(msg, obj_id), 10
-            )
+            self.create_subscription(PoseStamped, topic, _make_pose_cb(object_id), 10)
             self.get_logger().info(f"Subscribed to '{topic}' for Object ID {object_id}")
 
         self.pa_pub = self.create_publisher(PoseArray, '/aggregated_poses', 10)
 
-        # 2) Subscribers for each object pose topic
-        self.current_poses = {}  # object_id → latest PoseStamped
+        # Single subscriptions for Current_OBJ_position_N (use same helper)
+        self.current_poses = {}
         self.subs = []
-        for obj_id in [1, 2, 3]:  # update with your real IDs
+        for obj_id in [1, 2, 3]:  # adjust IDs as needed
             topic = f'/Current_OBJ_position_{obj_id}'
-            cb = lambda msg, id=obj_id: self.pose_cb(msg, id)
+            cb = _make_pose_cb(obj_id)
             self.subs.append(self.create_subscription(PoseStamped, topic, cb, 10))
+            self.get_logger().debug(f"Subscribed to {topic} for id {obj_id}")
 
-        # 3) Timer to republish the PoseArray at 10 Hz
+        self.get_logger().info("Initialization complete, creating timers and spinning")
+        # Timer to republish PoseArray at 10 Hz
         self.create_timer(0.1, self.publish_array)
+
+        # Small non-blocking probe to surface client/action availability (optional)
+        self._clients_ready = {
+            'motion_enable': False,
+            'set_mode': False,
+            'set_state': False,
+            'move_line': False,
+            'gripper_action': False,
+        }
+        self._client_probe_timer = self.create_timer(1.0, self._probe_clients)
+
+    def _probe_clients(self):
+        try:
+            if not self._clients_ready['motion_enable']:
+                self._clients_ready['motion_enable'] = self.motion_enable_client.wait_for_service(timeout_sec=0.5)
+            if not self._clients_ready['set_mode']:
+                self._clients_ready['set_mode'] = self.set_mode_client.wait_for_service(timeout_sec=0.5)
+            if not self._clients_ready['set_state']:
+                self._clients_ready['set_state'] = self.set_state_client.wait_for_service(timeout_sec=0.5)
+            if not self._clients_ready['move_line']:
+                self._clients_ready['move_line'] = self.move_line_client.wait_for_service(timeout_sec=0.5)
+            if not self._clients_ready['gripper_action']:
+                self._clients_ready['gripper_action'] = self.gripper_action_client.wait_for_server(timeout_sec=0.5)
+        except Exception as e:
+            self.get_logger().debug(f"Client probe error: {e}")
+
+        if all(self._clients_ready.values()):
+            self.get_logger().info("All xArm clients/actions ready")
+            self._client_probe_timer.cancel()
+            self._on_clients_ready()
+
+    def _on_clients_ready(self):
+        """One-time, non-blocking setup after xArm clients/actions become available."""
+        self.get_logger().info("Performing one-time setup after clients are ready")
+        # Optional: perform any small actions that must run when services/actions are available.
+        # Keep this short and non-blocking. Example safe checks:
+        try:
+            # Example: query state or log service presence; do not block here
+            self.get_logger().debug(f"Clients ready state: {self._clients_ready}")
+        except Exception as e:
+            self.get_logger().error(f"_on_clients_ready error: {e}")
+
 
 
     def _stop_and_capture(self, samples: int = None, settle_secs: float = 0.2, inter_frame_s: float = 0.02):
         if samples is None:
-            samples = self.n_samples
-        # Best-effort stop; replace with your controller API if different
+            samples = getattr(self, 'n_samples', 5)
+        # Best-effort stop without raising
         try:
             self.controller.stop_motion()
         except Exception:
             try:
-                self.controller.set_joint_velocity([0.0] * getattr(self.controller, 'n_joints', 5))
+                self.controller.set_joint_velocity([0.0] * getattr(self.controller, 'n_joints', 6))
             except Exception:
                 self.get_logger().warn("_stop_and_capture: controller stop attempt failed")
-        import time
-        self.get_logger().info(f"_stop_and_capture: waiting {settle_secs}s for robot to settle")
+        # Non-blocking short sleep is acceptable but keep small
         time.sleep(settle_secs)
-
         frames = []
         for _ in range(samples):
             try:
@@ -136,18 +205,27 @@ class FoundationPoseGraspBridge(Node):
         return frames
 
 
+
     def _lookup_latest_transform(self, target_frame: str, source_frame: str, timeout_s: float = 0.5):
-        now_zero = Time()  # request latest available transform
+        now_zero = Time()
         timeout = Duration(seconds=timeout_s)
-        if not self.tf_buffer.can_transform(target_frame, source_frame, now_zero, timeout=timeout):
-            raise RuntimeError(f"cannot transform {source_frame} -> {target_frame} within {timeout_s}s")
-        return self.tf_buffer.lookup_transform(target_frame, source_frame, now_zero, timeout=timeout)
-
-
+        try:
+            if not self.tf_buffer.can_transform(target_frame, source_frame, now_zero, timeout=timeout):
+                raise RuntimeError(f"cannot transform {source_frame} -> {target_frame} within {timeout_s}s")
+            return self.tf_buffer.lookup_transform(target_frame, source_frame, now_zero, timeout=timeout)
+        except Exception as e:
+            self.get_logger().error(f"_lookup_latest_transform failed: {e}")
+            raise
 
     def pose_cb(self, msg: PoseStamped, object_id: int):
-        # store the most recent pose for each object
-        self.current_poses[object_id] = msg
+        # thread-safe store of latest pose for object_id
+        try:
+            with getattr(self, 'state_lock'):
+                self.current_poses[object_id] = msg
+        except Exception:
+            # fallback when lock not set (avoid crashing)
+            self.current_poses[object_id] = msg
+
 
     def publish_array(self):
         if not self.current_poses:
