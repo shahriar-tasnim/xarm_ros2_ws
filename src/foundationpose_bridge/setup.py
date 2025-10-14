@@ -33,6 +33,7 @@ setup(
             # This line makes 'ros2 run foundationpose_bridge foundationpose_grasp_bridge' work
             # NEW line
             'foundationpose_grasp_bridge = foundationpose_bridge.foundationpose_grasp_bridge:main',
+            'static_camera_to_base = foundationpose_bridge.nodes.static_camera_to_base:main',
         ],
     },
 )

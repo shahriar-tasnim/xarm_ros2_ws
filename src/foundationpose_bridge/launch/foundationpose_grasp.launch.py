@@ -9,6 +9,13 @@ from ament_index_python.packages import get_package_share_directory
     # 1) Static TF: end-effector → camera (from hand_eye_calibration.yaml)
 
 def generate_launch_description():
+    static_node = Node(
+        package='foundationpose_bridge',
+        executable='static_camera_to_base',  # or use module/executable accordingly
+        name='static_camera_to_base',
+        output='screen'
+    )
+
     static_tf_publisher = Node(
         package='tf2_ros',
         executable='static_transform_publisher',
@@ -21,6 +28,8 @@ def generate_launch_description():
 
         ]
     )
+
+
     # 2) Robot IP argument for xArm driver
     robot_ip_arg = DeclareLaunchArgument(
         'robot_ip',
@@ -51,6 +60,9 @@ def generate_launch_description():
             'dof':          '5',
             'hw_ns':        'xarm',
             'add_gripper':  'true',
+            'add_vacuum_gripper': 'true',
+            'show_rviz': 'true',
+
         }.items()
     )
 
@@ -89,5 +101,6 @@ def generate_launch_description():
         robot_ip_arg,
         xarm_api_launch,
         static_tf_publisher,
+        static_node,
         delayed_bridge_node
     ])

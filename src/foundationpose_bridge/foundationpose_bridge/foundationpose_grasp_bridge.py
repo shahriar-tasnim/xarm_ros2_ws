@@ -46,37 +46,29 @@ OBJ_CONFIGS = {
 }
 
 class FoundationPoseGraspBridge(Node):
-
-    def _ensure_pose(self, maybe_pose) -> Pose:
+    def _extract_pose(self, maybe_pose) -> Pose | None:
+        """Return a geometry_msgs.msg.Pose from PoseStamped, Pose, or duck-typed object. Returns None if invalid."""
         from geometry_msgs.msg import Pose, PoseStamped
-        # handle None gracefully
+
         if maybe_pose is None:
-            self.get_logger().warn("_ensure_pose: got None, returning default Pose")
-            return Pose()
-        # if it's PoseStamped or Pose as expected
+            self.get_logger().warn("_extract_pose: got None")
+            return None
+
         if isinstance(maybe_pose, PoseStamped):
             return maybe_pose.pose
+
         if isinstance(maybe_pose, Pose):
             return maybe_pose
-        # attempt duck-typing: has .pose attribute
+
         if hasattr(maybe_pose, 'pose'):
             try:
                 return maybe_pose.pose
             except Exception:
                 pass
-        # attempt conversion from mapping-like object
-        try:
-            if isinstance(maybe_pose, dict):
-                p = Pose()
-                p.position.x = float(maybe_pose.get('position', {}).get('x', 0.0))
-                p.position.y = float(maybe_pose.get('position', {}).get('y', 0.0))
-                p.position.z = float(maybe_pose.get('position', {}).get('z', 0.0))
-                # ignore orientation unless present
-                return p
-        except Exception:
-            pass
-        self.get_logger().error(f"_ensure_pose: unexpected type {type(maybe_pose)}")
-        raise TypeError(f"Expected Pose or PoseStamped, got {type(maybe_pose)}")
+
+        self.get_logger().error(f"_extract_pose: unexpected type {type(maybe_pose)}")
+        return None
+
 
 
     def __init__(self):
@@ -248,132 +240,208 @@ class FoundationPoseGraspBridge(Node):
 
 
     def pose_callback(self, msg: PoseStamped, object_id: int):
-        # Re-stamp to now if TF lookup/extrapolation is causing issues (optional)
-        msg.header.stamp = self.get_clock().now().to_msg()
+        """Collect samples per object and trigger processing when enough are gathered."""
+        try:
+            # stamp to now to reduce TF extrapolation issues
+            msg.header.stamp = self.get_clock().now().to_msg()
 
-        # Early return on busy state
-        with self.state_lock:
-            if self.robot_is_moving or self.target_grasp_pose is not None:
-                return
+            # Early return if robot busy or target already locked
+            with self.state_lock:
+                if getattr(self, "robot_is_moving", False) or getattr(self, "target_grasp_pose", None) is not None:
+                    return
 
-        # Ensure sample list exists and store the PoseStamped
-        if object_id not in self.object_samples:
-            self.object_samples[object_id] = []
-        self.object_samples[object_id].append(msg)
+            # Ensure sample storage exists
+            if object_id not in self.object_samples:
+                self.object_samples[object_id] = []
 
-        # Trigger processing when enough samples collected
-        if len(self.object_samples[object_id]) >= self.n_samples:
-            self.get_logger().info(
-                f"Collected {self.n_samples} samples for Object ID {object_id}. Processing..."
-            )
-            self.process_and_transform_pose(object_id)
-            self.object_samples[object_id].clear()
+            # Append the new sample
+            self.object_samples[object_id].append(msg)
 
+            # Trigger processing when enough samples are collected
+            if len(self.object_samples[object_id]) >= getattr(self, "n_samples", 5):
+                self.get_logger().info(f"Collected {len(self.object_samples[object_id])} samples for Object ID {object_id}. Processing...")
+                # Copy and clear the buffer immediately to avoid blocking incoming messages
+                samples = list(self.object_samples[object_id])
+                self.object_samples[object_id].clear()
 
-    def process_and_transform_pose(self, object_id: int):
-        # average_poses returns a PoseStamped
-        avg_pose = self.average_poses(self.object_samples[object_id])
-        if avg_pose is None:
+                # Call the processor (it handles exceptions internally)
+                self.process_and_transform_pose(object_id, samples)
+
+        except Exception as e:
+            self.get_logger().error(f"pose_callback error for id {object_id}: {e}")
             return
 
+
+
+    def process_and_transform_pose(self, object_id: int, samples: list[PoseStamped]):
+        """Average collected samples, transform into robot base frame, normalize quaternion,
+        test graspability, and set target_grasp_pose if appropriate. All exceptions are caught here.
+        """
         try:
-            # lookup_transform: target = robot_base_frame, source = avg_pose.header.frame_id
-            transform = self.tf_buffer.lookup_transform(
-                self.robot_base_frame, avg_pose.header.frame_id, rclpy.time.Time()
-            )
-
-            # do_transform_pose expects PoseStamped and returns PoseStamped
-            transformed_stamped = do_transform_pose(avg_pose, transform)
-            # extract a Pose for downstream checks
-            pose_in_base_frame = self._ensure_pose(transformed_stamped)
-
-            # normalize quaternion to avoid downstream IK failures
-            qx = float(pose_in_base_frame.orientation.x)
-            qy = float(pose_in_base_frame.orientation.y)
-            qz = float(pose_in_base_frame.orientation.z)
-            qw = float(pose_in_base_frame.orientation.w)
-            norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-            if norm == 0.0:
-                raise ValueError("Transformed quaternion has zero norm")
-            pose_in_base_frame.orientation.x = qx / norm
-            pose_in_base_frame.orientation.y = qy / norm
-            pose_in_base_frame.orientation.z = qz / norm
-            pose_in_base_frame.orientation.w = qw / norm
-
-            # Check graspability (is_graspable expects a Pose)
-            if self.is_graspable(pose_in_base_frame):
-                self.get_logger().info(f"✅ Object ID {object_id} is graspable. Locking as target.")
-                base_frame_pose_stamped = PoseStamped()
-                base_frame_pose_stamped.header.frame_id = self.robot_base_frame
-                base_frame_pose_stamped.header.stamp = self.get_clock().now().to_msg()
-                base_frame_pose_stamped.pose = pose_in_base_frame
-                with self.state_lock:
-                    self.target_grasp_pose = base_frame_pose_stamped
+            # average_poses returns a PoseStamped or None
+            avg_pose = self.average_poses(samples)
+            if avg_pose is None:
+                self.get_logger().debug(f"average_poses returned None for object {object_id}")
                 return
-            else:
-                self.get_logger().warning(f"❌ Object ID {object_id} is NOT graspable (bad roll angle).")
-        except TransformException as ex:
-            self.get_logger().error(f"Could not transform pose for object {object_id}: {ex}")
+
+            if not getattr(avg_pose, "header", None) or not avg_pose.header.frame_id:
+                self.get_logger().warning(f"avg_pose missing header/frame for object {object_id}; skipping")
+                return
+
+            # TF lookup: use can_transform with bounded timeout before lookup_transform
+            from rclpy.time import Time
+            from rclpy.duration import Duration
+            from tf2_ros import TransformException
+            from tf2_geometry_msgs import do_transform_pose
+            from geometry_msgs.msg import PoseStamped
+
+            now = Time()
+            timeout = Duration(seconds=0.5)
+            try:
+                if not self.tf_buffer.can_transform(self.robot_base_frame, avg_pose.header.frame_id, now, timeout=timeout):
+                    self.get_logger().warning(
+                        f"TF not available: {avg_pose.header.frame_id} -> {self.robot_base_frame}; skipping object {object_id}"
+                    )
+                    return
+
+                transform = self.tf_buffer.lookup_transform(self.robot_base_frame, avg_pose.header.frame_id, now, timeout=timeout)
+            except TransformException as ex:
+                self.get_logger().warning(f"TF lookup failed for object {object_id}: {ex}")
+                return
+            except Exception as e:
+                self.get_logger().error(f"Unexpected TF error for object {object_id}: {e}")
+                return
+
+            # Build a PoseStamped to pass into do_transform_pose (ensure correct types)
+            try:
+                stamped = PoseStamped()
+                stamped.header = avg_pose.header
+                stamped.pose = avg_pose.pose
+                pose_stamped_in_base = do_transform_pose(stamped, transform)
+            except Exception as e:
+                self.get_logger().error(f"do_transform_pose failed for object {object_id}: {e}")
+                return
+
+            # Extract Pose (Pose object) from the resulting PoseStamped
+            pose_in_base_frame = self._extract_pose(pose_stamped_in_base)
+            if pose_in_base_frame is None:
+                self.get_logger().error(f"Failed to extract pose after transform for object {object_id}")
+                return
+
+            # Normalize quaternion to avoid downstream IK failures
+            try:
+                qx = float(pose_in_base_frame.orientation.x)
+                qy = float(pose_in_base_frame.orientation.y)
+                qz = float(pose_in_base_frame.orientation.z)
+                qw = float(pose_in_base_frame.orientation.w)
+                norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+                if norm < 1e-9:
+                    self.get_logger().warning(f"Transformed quaternion has near-zero norm for object {object_id}; skipping")
+                    return
+                pose_in_base_frame.orientation.x = qx / norm
+                pose_in_base_frame.orientation.y = qy / norm
+                pose_in_base_frame.orientation.z = qz / norm
+                pose_in_base_frame.orientation.w = qw / norm
+            except Exception as e:
+                self.get_logger().error(f"Quaternion normalization failed for object {object_id}: {e}")
+                return
+
+            # Final graspability check expects a Pose object
+            try:
+                if self.is_graspable(pose_in_base_frame):
+                    self.get_logger().info(f"✅ Object ID {object_id} is graspable. Locking as target.")
+                    base_frame_pose_stamped = PoseStamped()
+                    base_frame_pose_stamped.header.frame_id = self.robot_base_frame
+                    base_frame_pose_stamped.header.stamp = self.get_clock().now().to_msg()
+                    base_frame_pose_stamped.pose = pose_in_base_frame
+                    with self.state_lock:
+                        self.target_grasp_pose = base_frame_pose_stamped
+                    return
+                else:
+                    self.get_logger().warning(f"❌ Object ID {object_id} is NOT graspable (is_graspable returned False).")
+                    return
+            except Exception as e:
+                self.get_logger().error(f"is_graspable check failed for object {object_id}: {e}")
+                return
+
         except Exception as e:
             self.get_logger().error(f"Error processing pose for object {object_id}: {e}")
+            return
 
 
 
-    def average_poses(self, poses: list) -> PoseStamped | None:
-        """Return a PoseStamped with averaged position and orientation (quaternion)."""
-        if not poses:
-            self.get_logger().warning("average_poses called with empty list")
-            return None
 
-        # Validate inputs are PoseStamped-like (defensive)
-        samples = [p for p in poses if hasattr(p, "pose") and hasattr(p, "header")]
+    def average_poses(self, samples: list[PoseStamped]) -> PoseStamped | None:
+        """Average a list of PoseStamped samples into one PoseStamped or return None if invalid."""
+        import numpy as np
+        from scipy.spatial.transform import Rotation as R
+        from geometry_msgs.msg import PoseStamped, Pose
+
         if not samples:
-            self.get_logger().error("average_poses: no valid PoseStamped samples")
             return None
 
-        n = len(samples)
+        # Keep only PoseStamped-like samples with a non-empty frame_id
+        filtered = [s for s in samples if isinstance(s, PoseStamped) and getattr(s.header, "frame_id", "")]
+        if not filtered:
+            return None
 
-        # Average positions
-        avg_pos = np.zeros(3)
-        for ps in samples:
-            avg_pos += np.array([
-                ps.pose.position.x,
-                ps.pose.position.y,
-                ps.pose.position.z
-            ])
-        avg_pos /= float(n)
+        # Positions average
+        pos_arr = np.array([[s.pose.position.x, s.pose.position.y, s.pose.position.z] for s in filtered], dtype=float)
+        avg_pos = pos_arr.mean(axis=0)
 
-        # Average quaternions robustly using scipy Rotation mean
-        quats = np.array([
-            [ps.pose.orientation.x, ps.pose.orientation.y, ps.pose.orientation.z, ps.pose.orientation.w]
-            for ps in samples
-        ])
-        rot = R.from_quat(quats)
-        avg_quat = rot.mean().as_quat()  # returns [x, y, z, w]
+        # Helper to safely normalize a quaternion list-like [x,y,z,w]
+        def _safe_normalize_quat(q):
+            arr = np.array(q, dtype=float)
+            norm = np.linalg.norm(arr)
+            if norm < 1e-9:
+                raise ValueError("degenerate quaternion")
+            return (arr / norm).tolist()
 
-        # Log frame ids present and sample diagnostics
-        frames = {p.header.frame_id for p in samples if getattr(p.header, "frame_id", "")}
-        self.get_logger().debug(
-            f"average_poses: frames in samples: {', '.join(frames) if frames else 'none'}"
-        )
-        self.get_logger().debug(
-            f"average_poses: valid sample count={n}; sample_types={[type(p).__name__ for p in samples]}"
-        )
+        # Build list of normalized quaternions, skipping invalid entries
+        quats = []
+        for s in filtered:
+            q = [s.pose.orientation.x, s.pose.orientation.y, s.pose.orientation.z, s.pose.orientation.w]
+            try:
+                quats.append(_safe_normalize_quat(q))
+            except Exception:
+                self.get_logger().warning("Skipping invalid quaternion in average_poses")
 
+        # Compute average quaternion robustly when possible
+        if quats:
+            try:
+                rot = R.from_quat(np.array(quats))
+                avg_quat = rot.mean().as_quat().tolist()  # [x, y, z, w]
+            except Exception as e:
+                self.get_logger().warning(f"Quaternion averaging failed: {e}; falling back to first valid quat")
+                avg_quat = quats[0]
+        else:
+            self.get_logger().warning("No valid quaternions; using identity quaternion")
+            avg_quat = [0.0, 0.0, 0.0, 1.0]
+
+        # Build PoseStamped result using header from first filtered sample
         avg_pose = PoseStamped()
-        avg_pose.header = samples[0].header
-        avg_pose.pose.position.x = float(avg_pos[0])
-        avg_pose.pose.position.y = float(avg_pos[1])
-        avg_pose.pose.position.z = float(avg_pos[2])
-        avg_pose.pose.orientation.x = float(avg_quat[0])
-        avg_pose.pose.orientation.y = float(avg_quat[1])
-        avg_pose.pose.orientation.z = float(avg_quat[2])
-        avg_pose.pose.orientation.w = float(avg_quat[3])
+        avg_pose.header = filtered[0].header
+        avg_pose.header.stamp = self.get_clock().now().to_msg()
+        p = Pose()
+        p.position.x = float(avg_pos[0])
+        p.position.y = float(avg_pos[1])
+        p.position.z = float(avg_pos[2])
+        p.orientation.x = float(avg_quat[0])
+        p.orientation.y = float(avg_quat[1])
+        p.orientation.z = float(avg_quat[2])
+        p.orientation.w = float(avg_quat[3])
+        avg_pose.pose = p
 
         self.get_logger().debug(
-            f"average_poses: avg position = {avg_pos.tolist()}, avg quat = {avg_quat.tolist()}"
+            f"average_poses: frames in samples: {', '.join({s.header.frame_id for s in filtered})}"
         )
+        self.get_logger().debug(
+            f"average_poses: valid sample count={len(filtered)}; avg_pos={avg_pos.tolist()}; avg_quat={avg_quat}"
+        )
+
         return avg_pose
+
+
 
     def is_graspable(self, pose: 'geometry_msgs.msg.Pose') -> bool:
         """Evaluate whether the pose (Pose) is graspable. Expects a Pose, not PoseStamped."""
@@ -397,26 +465,25 @@ class FoundationPoseGraspBridge(Node):
             return None
 
         future = client.call_async(request)
-
-        start_time = time.time()
+        start = time.time()
         try:
             while not future.done():
-                if time.time() - start_time > timeout:
-                    # Attempt to cancel and report timeout
-                    try:
-                        future.cancel()
-                    except Exception:
-                        pass
-                    self.get_logger().error(f"Service call to '{service_name}' timed out after {timeout}s.")
+                if time.time() - start > timeout:
+                    self.get_logger().error(f"Service {service_name} timed out")
                     return None
                 time.sleep(0.05)
-        except KeyboardInterrupt:
-            try:
-                future.cancel()
-            except Exception:
-                pass
-            self.get_logger().error("Service call interrupted by user.")
+            result = future.result()
+        except Exception as e:
+            self.get_logger().error(f"Service {service_name} call exception: {e}")
             return None
+
+            #     except KeyboardInterrupt:
+            # try:
+            #     future.cancel()
+            # except Exception:
+            #     pass
+            # self.get_logger().error("Service call interrupted by user.")
+            # return None
 
         # future completed: handle result safely
         try:
