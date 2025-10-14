@@ -47,27 +47,54 @@ OBJ_CONFIGS = {
 
 class FoundationPoseGraspBridge(Node):
     def _extract_pose(self, maybe_pose) -> Pose | None:
-        """Return a geometry_msgs.msg.Pose from PoseStamped, Pose, or duck-typed object. Returns None if invalid."""
+        """
+        Safely extract a geometry_msgs.msg.Pose from:
+          - PoseStamped
+          - Pose
+          - duck-typed object with a valid .pose (Pose)
+        Returns None if invalid.
+        """
         from geometry_msgs.msg import Pose, PoseStamped
 
         if maybe_pose is None:
-            self.get_logger().warn("_extract_pose: got None")
+            self.get_logger().warning("_extract_pose: got None")
             return None
 
+        # Case 1: Already a PoseStamped
         if isinstance(maybe_pose, PoseStamped):
-            return maybe_pose.pose
+            if isinstance(maybe_pose.pose, Pose):
+                return maybe_pose.pose
+            else:
+                self.get_logger().error(
+                    f"_extract_pose: PoseStamped.pose is not a Pose (got {type(maybe_pose.pose)})"
+                )
+                return None
 
+        # Case 2: Already a Pose
         if isinstance(maybe_pose, Pose):
+
             return maybe_pose
 
-        if hasattr(maybe_pose, 'pose'):
-            try:
-                return maybe_pose.pose
-            except Exception:
-                pass
+        # Case 3: Duck-typed object with a .pose attribute
+        if hasattr(maybe_pose, "pose"):
+            inner = getattr(maybe_pose, "pose")
+            if isinstance(inner, Pose):
+                return inner
+            else:
+                self.get_logger().error(
+                    f"_extract_pose: .pose attribute exists but is not a Pose (got {type(inner)})"
+                )
+                return None
 
+        # Fallback: unexpected type
         self.get_logger().error(f"_extract_pose: unexpected type {type(maybe_pose)}")
         return None
+        pose_in_base_frame = self._extract_pose(pose_stamped_in_base)
+        if not isinstance(pose_in_base_frame, Pose):
+            self.get_logger().error(
+                f"_extract_pose returned {type(pose_in_base_frame)} instead of Pose"
+            )
+            return
 
 
 
@@ -240,36 +267,56 @@ class FoundationPoseGraspBridge(Node):
 
 
     def pose_callback(self, msg: PoseStamped, object_id: int):
-        """Collect samples per object and trigger processing when enough are gathered."""
+        samples = []
         try:
-            # stamp to now to reduce TF extrapolation issues
-            msg.header.stamp = self.get_clock().now().to_msg()
+            # Defensive type check (optional)
+            if not isinstance(msg, PoseStamped):
+                self.get_logger().error(
+                    f"pose_callback got unexpected type {type(msg)} for object {object_id}"
+                )
+                return
 
-            # Early return if robot busy or target already locked
+            # Store latest pose
+            self.current_poses[object_id] = msg
+
+            # Stamp to now (but preserve original if needed)
+            stamped_msg = PoseStamped()
+            stamped_msg.header = msg.header
+            stamped_msg.pose = msg.pose
+            stamped_msg.header.stamp = self.get_clock().now().to_msg()
+
             with self.state_lock:
+                # Early return if robot busy or target already locked
                 if getattr(self, "robot_is_moving", False) or getattr(self, "target_grasp_pose", None) is not None:
                     return
 
-            # Ensure sample storage exists
-            if object_id not in self.object_samples:
-                self.object_samples[object_id] = []
+                # Ensure sample storage exists
+                if object_id not in self.object_samples:
+                    self.object_samples[object_id] = []
 
-            # Append the new sample
-            self.object_samples[object_id].append(msg)
+                # Append the new sample
+                self.object_samples[object_id].append(stamped_msg)
 
-            # Trigger processing when enough samples are collected
-            if len(self.object_samples[object_id]) >= getattr(self, "n_samples", 5):
-                self.get_logger().info(f"Collected {len(self.object_samples[object_id])} samples for Object ID {object_id}. Processing...")
-                # Copy and clear the buffer immediately to avoid blocking incoming messages
-                samples = list(self.object_samples[object_id])
-                self.object_samples[object_id].clear()
+                # Trigger processing when enough samples are collected
+                if len(self.object_samples[object_id]) >= getattr(self, "n_samples", 5):
+                    samples = list(self.object_samples[object_id])
+                    self.object_samples[object_id].clear()
 
-                # Call the processor (it handles exceptions internally)
+            # Process outside the lock to avoid blocking other callbacks
+            if len(samples) > 0:
+                self.get_logger().info(
+                    f"Collected {len(samples)} samples for Object ID {object_id}. Processing..."
+                )
                 self.process_and_transform_pose(object_id, samples)
 
         except Exception as e:
-            self.get_logger().error(f"pose_callback error for id {object_id}: {e}")
-            return
+            import traceback
+            self.get_logger().error(
+                f"pose_callback error for id {object_id}: {e}\n{traceback.format_exc()}"
+            )
+
+            #self.get_logger().error(f"pose_callback error for id {object_id}: {e}", exc_info=True)
+
 
 
 
@@ -285,8 +332,15 @@ class FoundationPoseGraspBridge(Node):
                 return
 
             if not getattr(avg_pose, "header", None) or not avg_pose.header.frame_id:
-                self.get_logger().warning(f"avg_pose missing header/frame for object {object_id}; skipping")
+                self.get_logger().warning(
+                    f"avg_pose missing header/frame for object {object_id}; skipping"
+                )
                 return
+
+            # Debug after avg_pose exists
+            self.get_logger().debug(
+                f"Before transform: avg_pose={type(avg_pose)}, pose={avg_pose.pose}"
+            )
 
             # TF lookup: use can_transform with bounded timeout before lookup_transform
             from rclpy.time import Time
