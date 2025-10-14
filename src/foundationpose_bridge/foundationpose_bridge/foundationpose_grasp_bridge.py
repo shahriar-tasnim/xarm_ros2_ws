@@ -46,13 +46,11 @@ OBJ_CONFIGS = {
 }
 
 class FoundationPoseGraspBridge(Node):
-    def _extract_pose(self, maybe_pose) -> Pose | None:
-        """
-        Safely extract a geometry_msgs.msg.Pose from:
-          - PoseStamped
-          - Pose
-          - duck-typed object with a valid .pose (Pose)
-        Returns None if invalid.
+    def _extract_pose(self, maybe_pose) -> "geometry_msgs.msg.Pose | None":
+        """Safely return a geometry_msgs.msg.Pose from a variety of inputs.
+
+        Accepts: Pose, PoseStamped, objects with a .pose attribute (which may itself be
+        a Pose or PoseStamped). Logs clear errors and returns None on unexpected types.
         """
         from geometry_msgs.msg import Pose, PoseStamped
 
@@ -60,44 +58,41 @@ class FoundationPoseGraspBridge(Node):
             self.get_logger().warning("_extract_pose: got None")
             return None
 
-        # Case 1: Already a PoseStamped
-        if isinstance(maybe_pose, PoseStamped):
-            if isinstance(maybe_pose.pose, Pose):
-                return maybe_pose.pose
-            else:
-                self.get_logger().error(
-                    f"_extract_pose: PoseStamped.pose is not a Pose (got {type(maybe_pose.pose)})"
-                )
-                return None
-
-        # Case 2: Already a Pose
+        # Direct Pose
         if isinstance(maybe_pose, Pose):
-
             return maybe_pose
 
-        # Case 3: Duck-typed object with a .pose attribute
-        if hasattr(maybe_pose, "pose"):
-            inner = getattr(maybe_pose, "pose")
+        # PoseStamped -> return inner Pose (if valid)
+        if isinstance(maybe_pose, PoseStamped):
+            inner = getattr(maybe_pose, "pose", None)
             if isinstance(inner, Pose):
                 return inner
-            else:
-                self.get_logger().error(
-                    f"_extract_pose: .pose attribute exists but is not a Pose (got {type(inner)})"
-                )
-                return None
+            # Defensive: handle nested/malformed cases
+            if isinstance(inner, PoseStamped):
+                return inner.pose
+            self.get_logger().error(
+                f"_extract_pose: PoseStamped.pose is not a Pose (got {type(inner)})"
+            )
+            return None
 
-        # Fallback: unexpected type
+        # Duck-typed: object has .pose (try to extract recursively)
+        if hasattr(maybe_pose, "pose"):
+            inner = getattr(maybe_pose, "pose")
+            # If inner is Pose, done
+            if isinstance(inner, Pose):
+                return inner
+            # If inner is PoseStamped or has a .pose, recurse once more
+            if isinstance(inner, PoseStamped) or hasattr(inner, "pose"):
+                return self._extract_pose(inner)
+            self.get_logger().error(
+                f"_extract_pose: .pose attribute exists but is not a Pose or PoseStamped (got {type(inner)})"
+            )
+            return None
+
+        # Final fallback: unexpected type
         self.get_logger().error(f"_extract_pose: unexpected type {type(maybe_pose)}")
         return None
-        pose_in_base_frame = self._extract_pose(pose_stamped_in_base)
-        if not isinstance(pose_in_base_frame, Pose):
-            self.get_logger().error(
-                f"_extract_pose returned {type(pose_in_base_frame)} instead of Pose"
-            )
-            return
-
-
-
+        
     def __init__(self):
         super().__init__('foundationpose_grasp_bridge')
         self.get_logger().info("🚀 Initializing FoundationPose Grasp Bridge...")
@@ -321,9 +316,6 @@ class FoundationPoseGraspBridge(Node):
 
 
     def process_and_transform_pose(self, object_id: int, samples: list[PoseStamped]):
-        """Average collected samples, transform into robot base frame, normalize quaternion,
-        test graspability, and set target_grasp_pose if appropriate. All exceptions are caught here.
-        """
         try:
             # average_poses returns a PoseStamped or None
             avg_pose = self.average_poses(samples)
@@ -371,13 +363,15 @@ class FoundationPoseGraspBridge(Node):
                 stamped = PoseStamped()
                 stamped.header = avg_pose.header
                 stamped.pose = avg_pose.pose
-                pose_stamped_in_base = do_transform_pose(stamped, transform)
+                pose_in_base_frame_stamped = do_transform_pose(stamped, transform)                  #pose_stamped_in_base = do_transform_pose(stamped, transform)
+                pose_in_base_frame = pose_in_base_frame_stamped.pose
+
             except Exception as e:
                 self.get_logger().error(f"do_transform_pose failed for object {object_id}: {e}")
                 return
 
             # Extract Pose (Pose object) from the resulting PoseStamped
-            pose_in_base_frame = self._extract_pose(pose_stamped_in_base)
+            pose_in_base_frame = self._extract_pose(pose_in_base_frame_stamped)
             if pose_in_base_frame is None:
                 self.get_logger().error(f"Failed to extract pose after transform for object {object_id}")
                 return
