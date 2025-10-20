@@ -34,6 +34,8 @@ setup(
             # NEW line
             'foundationpose_grasp_bridge = foundationpose_bridge.foundationpose_grasp_bridge:main',
             'static_camera_to_base = foundationpose_bridge.nodes.static_camera_to_base:main',
+            'pose_debug = foundationpose_bridge.pose_debug:main',
+
         ],
     },
 )
