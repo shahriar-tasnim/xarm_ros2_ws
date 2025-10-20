@@ -2,12 +2,7 @@
 """
 foundationpose_grasp_bridge.py
 
-ROS2 Humble node:
-- Runtime topic-type adapter for geometry_msgs/Pose vs PoseStamped.
-- Accumulates N samples per object, averages, transforms into robot_base_frame.
-- Broadcasts TF and publishes JSON on /transformed_detected_objects.
-- Robust xArm service client initialization and guarded service wrappers.
-Extensive logging to ease troubleshooting.
+ROS2 Humble node with timeout-based averaging and improved error handling.
 """
 from __future__ import annotations
 import importlib
@@ -47,8 +42,7 @@ class FoundationPoseGraspBridge(Node):
 
         # Frames and config defaults
         self.camera_frame = "/camera_color_optical_frame"
-        self.robot_base_frame = "link_base" 
-        #self.robot_base_frame =  "link_eef"
+        self.robot_base_frame = "link_base"
 
         # Pose accumulation per object_id
         self.accumulators: Dict[int, Dict] = {}
@@ -69,7 +63,7 @@ class FoundationPoseGraspBridge(Node):
         self.declare_parameter('robot_base_frame', 'link_base')
         self.declare_parameter('publish_topic', '/transformed_detected_objects')
         self.declare_parameter('robot_state_topic', '/xarm/xarm_states')
-        self.declare_parameter('n_samples', 50)
+        self.declare_parameter('n_samples', 3)
         self.declare_parameter('sample_timeout', 5.0)
         self.declare_parameter('broadcast_rate_hz', 10.0)
         self.declare_parameter('use_xarm_clients', True)
@@ -97,7 +91,7 @@ class FoundationPoseGraspBridge(Node):
             'FATAL': LoggingSeverity.FATAL
         }
         self.get_logger().set_level(level_map.get(level, LoggingSeverity.INFO))
-        self.get_logger().info(f"Starting with topics={self.foundationpose_topics}, camera_frame={self.camera_frame}, robot_base_frame={self.robot_base_frame}, N_SAMPLES={self.N_SAMPLES}, use_xarm_clients={self.use_xarm_clients}")
+        self.get_logger().info(f"Starting with topics={self.foundationpose_topics}, camera_frame={self.camera_frame}, robot_base_frame={self.robot_base_frame}, N_SAMPLES={self.N_SAMPLES}, sample_timeout={self.sample_timeout}, use_xarm_clients={self.use_xarm_clients}")
 
         # initialize accumulators for all topics
         for idx, topic in enumerate(self.foundationpose_topics, start=1):
@@ -134,7 +128,7 @@ class FoundationPoseGraspBridge(Node):
         if self.use_xarm_clients:
             self._init_xarm_clients()
 
-        # timer to process averaged poses
+        # timer to process averaged poses and timeout-based averaging
         self.create_timer(1.0 / max(0.1, self.broadcast_rate_hz), self._timer_cb)
         self.get_logger().info("foundationpose_grasp_bridge node started and ready")
 
@@ -169,7 +163,8 @@ class FoundationPoseGraspBridge(Node):
             "Name": f"Object_{object_id}",
             "X": 0.0, "Y": 0.0, "Z": 0.0,
             "dX": 0.0, "dY": 0.0, "dZ": 0.0, "dW": 0.0,
-            "samples_collected": 0
+            "samples_collected": 0,
+            "first_sample_time": None
         }
         self.averaged_ready[object_id] = False
         self.averaged_pose[object_id] = None
@@ -195,6 +190,10 @@ class FoundationPoseGraspBridge(Node):
             return
 
         try:
+            # set first_sample_time if this is the first sample in the current accumulation window
+            if slot.get("samples_collected", 0) == 0:
+                slot["first_sample_time"] = self.get_clock().now()
+
             slot["X"] += float(pose.position.x)
             slot["Y"] += float(pose.position.y)
             slot["Z"] += float(pose.position.z)
@@ -203,26 +202,31 @@ class FoundationPoseGraspBridge(Node):
             slot["dZ"] += float(pose.orientation.z)
             slot["dW"] += float(pose.orientation.w)
             slot["samples_collected"] = slot.get("samples_collected", 0) + 1
-            self.get_logger().debug(f"Object {object_id} accumulated samples={slot['samples_collected']}")
+
+            remaining = max(0, self.N_SAMPLES - slot["samples_collected"])
+            self.get_logger().debug(f"Object {object_id} accumulated samples={slot['samples_collected']} (remaining {remaining} to reach N_SAMPLES={self.N_SAMPLES})")
         except Exception as e:
             self.get_logger().warn(f"Malformed pose message for object {object_id}: {e}")
             return
 
+        # If we've reached N_SAMPLES, compute average now
         if slot["samples_collected"] >= self.N_SAMPLES:
-            s = float(slot["samples_collected"])
-            avg = Pose()
-            avg.position.x = slot["X"] / s
-            avg.position.y = slot["Y"] / s
-            avg.position.z = slot["Z"] / s
-            avg.orientation.x = slot["dX"] / s
-            avg.orientation.y = slot["dY"] / s
-            avg.orientation.z = slot["dZ"] / s
-            avg.orientation.w = slot["dW"] / s
-            self.averaged_pose[object_id] = avg
-            self.averaged_ready[object_id] = True
-            self.get_logger().info(f"Averaged pose ready for object_id {object_id}")
-            # reset accumulator for next cycle
-            slot.update({"X": 0.0, "Y": 0.0, "Z": 0.0, "dX": 0.0, "dY": 0.0, "dZ": 0.0, "dW": 0.0, "samples_collected": 0})
+            try:
+                s = float(slot["samples_collected"])
+                avg = Pose()
+                avg.position.x = slot["X"] / s
+                avg.position.y = slot["Y"] / s
+                avg.position.z = slot["Z"] / s
+                avg.orientation.x = slot["dX"] / s
+                avg.orientation.y = slot["dY"] / s
+                avg.orientation.z = slot["dZ"] / s
+                avg.orientation.w = slot["dW"] / s
+                self.averaged_pose[object_id] = avg
+                self.averaged_ready[object_id] = True
+                self.get_logger().info(f"Averaged pose ready for object_id {object_id} (collected {int(s)} samples)")
+            finally:
+                # reset accumulator for next window
+                slot.update({"X": 0.0, "Y": 0.0, "Z": 0.0, "dX": 0.0, "dY": 0.0, "dZ": 0.0, "dW": 0.0, "samples_collected": 0, "first_sample_time": None})
 
     def robot_state_callback(self, msg: RobotMsg):
         self.last_robot_msg_time = self.get_clock().now()
@@ -235,7 +239,8 @@ class FoundationPoseGraspBridge(Node):
                 self.accumulators[oid].update({
                     "X": 0.0, "Y": 0.0, "Z": 0.0,
                     "dX": 0.0, "dY": 0.0, "dZ": 0.0, "dW": 0.0,
-                    "samples_collected": 0
+                    "samples_collected": 0,
+                    "first_sample_time": None
                 })
                 self.averaged_ready[oid] = False
                 self.averaged_pose[oid] = None
@@ -245,19 +250,52 @@ class FoundationPoseGraspBridge(Node):
             self.is_robot_in_motion = False
 
     def _timer_cb(self):
-        # 1) Guards: nothing to do if robot moving or no ready averaged poses
+        # Skip while robot is moving
         if self.is_robot_in_motion:
             self.get_logger().debug("Skipping timer work while robot in motion")
-            return
-
-        ready_objects = [oid for oid, ready in self.averaged_ready.items() if ready]
-        if not ready_objects:
-            self.get_logger().debug("No averaged poses ready; skipping transform step")
             return
 
         now_time = self.get_clock().now()
         now_msg = now_time.to_msg()
         payload = {}
+
+        # First: check for timeout-based averaging on accumulators that haven't reached N_SAMPLES
+        for object_id, slot in list(self.accumulators.items()):
+            try:
+                samples = slot.get("samples_collected", 0)
+                first_t = slot.get("first_sample_time")
+                if samples > 0 and first_t is not None:
+                    # compute elapsed seconds
+                    try:
+                        elapsed = (now_time - first_t).nanoseconds / 1e9
+                    except Exception:
+                        # fallback to zero on unexpected types
+                        elapsed = 0.0
+
+                    if elapsed >= float(self.sample_timeout):
+                        s = float(samples)
+                        avg = Pose()
+                        avg.position.x = slot["X"] / s
+                        avg.position.y = slot["Y"] / s
+                        avg.position.z = slot["Z"] / s
+                        avg.orientation.x = slot["dX"] / s
+                        avg.orientation.y = slot["dY"] / s
+                        avg.orientation.z = slot["dZ"] / s
+                        avg.orientation.w = slot["dW"] / s
+                        self.averaged_pose[object_id] = avg
+                        self.averaged_ready[object_id] = True
+                        self.get_logger().warn(f"Averaged pose ready for object_id {object_id} by timeout (collected {int(s)} samples, timeout={self.sample_timeout}s)")
+                        # reset accumulator for next window
+                        slot.update({"X": 0.0, "Y": 0.0, "Z": 0.0, "dX": 0.0, "dY": 0.0, "dZ": 0.0, "dW": 0.0, "samples_collected": 0, "first_sample_time": None})
+            except Exception as e:
+                self.get_logger().warn(f"Error during timeout averaging for object {object_id}: {e}")
+                continue
+
+        # Now process all averaged_ready objects (may be populated by N_SAMPLES or timeout)
+        ready_objects = [oid for oid, ready in self.averaged_ready.items() if ready]
+        if not ready_objects:
+            self.get_logger().debug("No averaged poses ready; skipping transform step")
+            return
 
         for object_id in ready_objects:
             avg_pose = self.averaged_pose.get(object_id)
@@ -273,7 +311,7 @@ class FoundationPoseGraspBridge(Node):
 
             src_time = Time.from_msg(pstamped.header.stamp)
 
-            # check TF availability; if not ready, skip this object and keep processing others
+            # check TF availability; if not ready, leave averaged_ready True so it will retry on next timer cycle
             try:
                 ok = self.tf_buffer.can_transform(
                     self.robot_base_frame,
@@ -287,7 +325,6 @@ class FoundationPoseGraspBridge(Node):
 
             if not ok:
                 self.get_logger().warn(f"TF not available: {pstamped.header.frame_id} → {self.robot_base_frame} for object {object_id}; will retry later")
-                # leave averaged_ready True so it will retry on next timer cycle
                 continue
 
             try:
@@ -338,6 +375,7 @@ class FoundationPoseGraspBridge(Node):
                 "Grasp": bool(graspable)
             }
             self.transformed_to_base[object_id] = obj_dict
+
             payload[f"Object_{object_id}"] = obj_dict
 
             # publish TF
@@ -417,6 +455,13 @@ class FoundationPoseGraspBridge(Node):
                 self.cli_gripper_move = self.create_client(srv_types['GripperMove'], '/xarm/gripper_move')
             if 'GripperConfig' in srv_types:
                 self.cli_gripper_config = self.create_client(srv_types['GripperConfig'], '/xarm/gripper_config')
+                # Defensive check: only keep it if the service is really there
+                if not self.cli_gripper_config.wait_for_service(timeout_sec=2.0):
+                    self.get_logger().warn(
+                        "GripperConfig service not available in this driver build. "
+                        "Proceeding with GripperMove only."
+                    )
+                    self.cli_gripper_config = None
 
             core_present = any(hasattr(self, name) for name in ['cli_set_mode', 'cli_set_state', 'cli_set_position', 'cli_set_servo_angle'])
             if core_present:

@@ -1,0 +1,28 @@
+digraph G {
+"camera_link" -> "camera_depth_frame"[label=" Broadcaster: default_authority\nAverage rate: 10000.0\nBuffer length: 0.0\nMost recent transform: 0.0\nOldest transform: 0.0\n"];
+"camera_depth_frame" -> "camera_depth_optical_frame"[label=" Broadcaster: default_authority\nAverage rate: 10000.0\nBuffer length: 0.0\nMost recent transform: 0.0\nOldest transform: 0.0\n"];
+"camera_link" -> "camera_color_frame"[label=" Broadcaster: default_authority\nAverage rate: 10000.0\nBuffer length: 0.0\nMost recent transform: 0.0\nOldest transform: 0.0\n"];
+"link_base" -> "camera_color_optical_frame"[label=" Broadcaster: default_authority\nAverage rate: 10000.0\nBuffer length: 0.0\nMost recent transform: 0.0\nOldest transform: 0.0\n"];
+"world" -> "link_base"[label=" Broadcaster: default_authority\nAverage rate: 10000.0\nBuffer length: 0.0\nMost recent transform: 0.0\nOldest transform: 0.0\n"];
+"link_eef" -> "xarm_gripper_base_link"[label=" Broadcaster: default_authority\nAverage rate: 10000.0\nBuffer length: 0.0\nMost recent transform: 0.0\nOldest transform: 0.0\n"];
+"link5" -> "link_eef"[label=" Broadcaster: default_authority\nAverage rate: 10000.0\nBuffer length: 0.0\nMost recent transform: 0.0\nOldest transform: 0.0\n"];
+"link4" -> "link5"[label=" Broadcaster: default_authority\nAverage rate: 10.2\nBuffer length: 5.0\nMost recent transform: 1761000843.436707\nOldest transform: 1761000838.436754\n"];
+"xarm_gripper_base_link" -> "link_tcp"[label=" Broadcaster: default_authority\nAverage rate: 10000.0\nBuffer length: 0.0\nMost recent transform: 0.0\nOldest transform: 0.0\n"];
+"xarm_gripper_base_link" -> "left_outer_knuckle"[label=" Broadcaster: default_authority\nAverage rate: 10.2\nBuffer length: 5.0\nMost recent transform: 1761000843.436707\nOldest transform: 1761000838.436754\n"];
+"link_base" -> "link1"[label=" Broadcaster: default_authority\nAverage rate: 10.2\nBuffer length: 5.0\nMost recent transform: 1761000843.436707\nOldest transform: 1761000838.436754\n"];
+"link1" -> "link2"[label=" Broadcaster: default_authority\nAverage rate: 10.2\nBuffer length: 5.0\nMost recent transform: 1761000843.436707\nOldest transform: 1761000838.436754\n"];
+"link2" -> "link3"[label=" Broadcaster: default_authority\nAverage rate: 10.2\nBuffer length: 5.0\nMost recent transform: 1761000843.436707\nOldest transform: 1761000838.436754\n"];
+"link3" -> "link4"[label=" Broadcaster: default_authority\nAverage rate: 10.2\nBuffer length: 5.0\nMost recent transform: 1761000843.436707\nOldest transform: 1761000838.436754\n"];
+"left_outer_knuckle" -> "left_finger"[label=" Broadcaster: default_authority\nAverage rate: 10.2\nBuffer length: 5.0\nMost recent transform: 1761000843.436707\nOldest transform: 1761000838.436754\n"];
+"xarm_gripper_base_link" -> "left_inner_knuckle"[label=" Broadcaster: default_authority\nAverage rate: 10.2\nBuffer length: 5.0\nMost recent transform: 1761000843.436707\nOldest transform: 1761000838.436754\n"];
+"right_outer_knuckle" -> "right_finger"[label=" Broadcaster: default_authority\nAverage rate: 10.2\nBuffer length: 5.0\nMost recent transform: 1761000843.436707\nOldest transform: 1761000838.436754\n"];
+"xarm_gripper_base_link" -> "right_outer_knuckle"[label=" Broadcaster: default_authority\nAverage rate: 10.2\nBuffer length: 5.0\nMost recent transform: 1761000843.436707\nOldest transform: 1761000838.436754\n"];
+"xarm_gripper_base_link" -> "right_inner_knuckle"[label=" Broadcaster: default_authority\nAverage rate: 10.2\nBuffer length: 5.0\nMost recent transform: 1761000843.436707\nOldest transform: 1761000838.436754\n"];
+"link_base" -> "Object_1_Object_1"[label=" Broadcaster: default_authority\nAverage rate: 1.042\nBuffer length: 4.8\nMost recent transform: 1761000843.426292\nOldest transform: 1761000838.626282\n"];
+"link_base" -> "Object_2_Object_2"[label=" Broadcaster: default_authority\nAverage rate: 1.111\nBuffer length: 3.6\nMost recent transform: 1761000842.326301\nOldest transform: 1761000838.726312\n"];
+"link_base" -> "Object_3_Object_3"[label=" Broadcaster: default_authority\nAverage rate: 1.111\nBuffer length: 3.6\nMost recent transform: 1761000842.426299\nOldest transform: 1761000838.826346\n"];
+edge [style=invis];
+ subgraph cluster_legend { style=bold; color=black; label ="view_frames Result";
+"Recorded at time: 1761000843.4530034"[ shape=plaintext ] ;
+}->"world";
+}
