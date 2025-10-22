@@ -22,7 +22,7 @@ def generate_launch_description():
             # rotation as quaternion qx qy qz qw
             "-0.002053764557758081",
             "0.008549615327250404",
-            "-0.7181193669041934",
+            "0.7181193669041934",
             "0.6958643984326385",
             # parent_frame child_frame
             "link_base",

@@ -56,7 +56,7 @@ def generate_launch_description():
                         '/Current_OBJ_position_3'
                     ],
                     'n_samples': 3,
-                    'camera_frame': 'camera_color_optical_frame',
+                    #'camera_frame': 'camera_color_optical_frame',
                     'robot_base_frame': 'link_base',
                     'publish_topic': '/transformed_detected_objects',
                     'robot_state_topic': '/xarm/xarm_states',

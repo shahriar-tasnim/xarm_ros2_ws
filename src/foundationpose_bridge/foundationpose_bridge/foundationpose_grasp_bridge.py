@@ -9,6 +9,7 @@ import importlib
 import functools
 import json
 import math
+import time
 from typing import Dict, Optional
 import rclpy
 from rclpy.node import Node
@@ -20,7 +21,8 @@ from std_msgs.msg import String
 from geometry_msgs.msg import Pose, PoseStamped, TransformStamped
 from xarm_msgs.msg import RobotMsg
 from tf_transformations import euler_from_quaternion
-from tf2_ros import Buffer, TransformListener, TransformException, TransformBroadcaster
+from tf2_ros import Buffer, TransformListener, TransformException, TransformBroadcaster, LookupException, ConnectivityException, ExtrapolationException
+
 
 # Robot poses and gripper constants (optional helpers)
 SAFE_TRAVEL_POSE = [0.365, -0.164, 0.175, 3.142, 0.000, 0.677]
@@ -35,13 +37,13 @@ class FoundationPoseGraspBridge(Node):
     def __init__(self):
         super().__init__("foundationpose_grasp_bridge")
 
-        # tf2 buffer/listener/broadcaster
+        # tf2 buffer/listener/broadcaster (single initialization)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.tf_broadcaster = TransformBroadcaster(self)
 
         # Frames and config defaults
-        self.camera_frame = "/camera_color_optical_frame"
+        self.camera_frame = "camera_link"
         self.robot_base_frame = "link_base"
 
         # Pose accumulation per object_id
@@ -59,7 +61,7 @@ class FoundationPoseGraspBridge(Node):
 
         # Declare parameters with defaults
         self.declare_parameter('foundationpose_topics', ['/Current_OBJ_position_1', '/Current_OBJ_position_2', '/Current_OBJ_position_3'])
-        self.declare_parameter('camera_frame', '/camera_color_optical_frame')
+        self.declare_parameter('camera_frame', '/camera_link')
         self.declare_parameter('robot_base_frame', 'link_base')
         self.declare_parameter('publish_topic', '/transformed_detected_objects')
         self.declare_parameter('robot_state_topic', '/xarm/xarm_states')
@@ -72,8 +74,8 @@ class FoundationPoseGraspBridge(Node):
         # Read parameters robustly (handles single string or string array)
         self.foundationpose_topics = self._read_string_list_param('foundationpose_topics',
                                                                   ['/Current_OBJ_position_1','/Current_OBJ_position_2','/Current_OBJ_position_3'])
-        self.camera_frame = self._read_param_str('camera_frame', self.camera_frame)
-        self.robot_base_frame = self._read_param_str('robot_base_frame', self.robot_base_frame)
+        self.camera_frame = self._read_param_str('camera_frame', 'camera_link').lstrip('/')
+        self.robot_base_frame = self._read_param_str('robot_base_frame', 'link_base').lstrip('/')
         self.publish_topic = self._read_param_str('publish_topic', '/transformed_detected_objects')
         self.robot_state_topic = self._read_param_str('robot_state_topic', '/xarm/xarm_states')
         self.N_SAMPLES = int(self.get_parameter('n_samples').get_parameter_value().integer_value)
@@ -93,6 +95,9 @@ class FoundationPoseGraspBridge(Node):
         self.get_logger().set_level(level_map.get(level, LoggingSeverity.INFO))
         self.get_logger().info(f"Starting with topics={self.foundationpose_topics}, camera_frame={self.camera_frame}, robot_base_frame={self.robot_base_frame}, N_SAMPLES={self.N_SAMPLES}, sample_timeout={self.sample_timeout}, use_xarm_clients={self.use_xarm_clients}")
 
+        # check TF availability once on startup
+        self._check_tf_ready(self.camera_frame, self.robot_base_frame)
+
         # initialize accumulators for all topics
         for idx, topic in enumerate(self.foundationpose_topics, start=1):
             object_id = self._extract_object_id(topic) or idx
@@ -109,7 +114,6 @@ class FoundationPoseGraspBridge(Node):
         for idx, topic in enumerate(self.foundationpose_topics, start=1):
             object_id = self._extract_object_id(topic) or idx
             types = available_topics.get(topic, [])
-            # subscribe to preferred type if present, else fallback to Pose
             try:
                 if 'geometry_msgs/msg/PoseStamped' in types:
                     self.create_subscription(PoseStamped, topic, functools.partial(self._pose_msg_cb, object_id), 10)
@@ -131,6 +135,18 @@ class FoundationPoseGraspBridge(Node):
         # timer to process averaged poses and timeout-based averaging
         self.create_timer(1.0 / max(0.1, self.broadcast_rate_hz), self._timer_cb)
         self.get_logger().info("foundationpose_grasp_bridge node started and ready")
+
+    def _check_tf_ready(self, src, dst, timeout_sec: float = 2.0) -> bool:
+        start = time.time()
+        while time.time() - start < timeout_sec:
+            try:
+                _ = self.tf_buffer.lookup_transform(dst, src, rclpy.time.Time())
+                self.get_logger().info(f"TF ready: {src} -> {dst}")
+                return True
+            except (LookupException, ConnectivityException, ExtrapolationException):
+                time.sleep(0.1)
+        self.get_logger().warning(f"TF NOT ready after {timeout_sec}s: {src} -> {dst}")
+        return False
 
     # ---------- helpers ----------
     def _read_string_list_param(self, name: str, default: list) -> list:
@@ -255,21 +271,20 @@ class FoundationPoseGraspBridge(Node):
             self.get_logger().debug("Skipping timer work while robot in motion")
             return
 
+        # Use a single consistent 'now' for stamps and TF queries
         now_time = self.get_clock().now()
         now_msg = now_time.to_msg()
-        payload = {}
+        payload: Dict[str, dict] = {}
 
-        # First: check for timeout-based averaging on accumulators that haven't reached N_SAMPLES
+        # ---------- timeout-based averaging (unchanged logic, but clearer) ----------
         for object_id, slot in list(self.accumulators.items()):
             try:
                 samples = slot.get("samples_collected", 0)
                 first_t = slot.get("first_sample_time")
                 if samples > 0 and first_t is not None:
-                    # compute elapsed seconds
                     try:
                         elapsed = (now_time - first_t).nanoseconds / 1e9
                     except Exception:
-                        # fallback to zero on unexpected types
                         elapsed = 0.0
 
                     if elapsed >= float(self.sample_timeout):
@@ -284,14 +299,19 @@ class FoundationPoseGraspBridge(Node):
                         avg.orientation.w = slot["dW"] / s
                         self.averaged_pose[object_id] = avg
                         self.averaged_ready[object_id] = True
-                        self.get_logger().warn(f"Averaged pose ready for object_id {object_id} by timeout (collected {int(s)} samples, timeout={self.sample_timeout}s)")
-                        # reset accumulator for next window
-                        slot.update({"X": 0.0, "Y": 0.0, "Z": 0.0, "dX": 0.0, "dY": 0.0, "dZ": 0.0, "dW": 0.0, "samples_collected": 0, "first_sample_time": None})
+                        self.get_logger().warn(
+                            f"Averaged pose ready for object_id {object_id} by timeout (collected {int(s)} samples, timeout={self.sample_timeout}s)"
+                        )
+                        slot.update({
+                            "X": 0.0, "Y": 0.0, "Z": 0.0,
+                            "dX": 0.0, "dY": 0.0, "dZ": 0.0, "dW": 0.0,
+                            "samples_collected": 0, "first_sample_time": None
+                        })
             except Exception as e:
                 self.get_logger().warn(f"Error during timeout averaging for object {object_id}: {e}")
                 continue
 
-        # Now process all averaged_ready objects (may be populated by N_SAMPLES or timeout)
+        # ---------- process averaged poses ----------
         ready_objects = [oid for oid, ready in self.averaged_ready.items() if ready]
         if not ready_objects:
             self.get_logger().debug("No averaged poses ready; skipping transform step")
@@ -304,27 +324,25 @@ class FoundationPoseGraspBridge(Node):
                 self.averaged_ready[object_id] = False
                 continue
 
+            # Build a stamped pose in camera frame using the consistent now_msg
             pstamped = PoseStamped()
-            pstamped.header.frame_id = self.camera_frame
+            pstamped.header.frame_id = self.camera_frame.lstrip('/')
             pstamped.header.stamp = now_msg
             pstamped.pose = avg_pose
 
-            src_time = Time.from_msg(pstamped.header.stamp)
-
-            # check TF availability; if not ready, leave averaged_ready True so it will retry on next timer cycle
+            # Use the same now_time when asking TF (avoid Time() mismatches)
             try:
-                ok = self.tf_buffer.can_transform(
-                    self.robot_base_frame,
-                    pstamped.header.frame_id,
-                    src_time,
-                    timeout=Duration(seconds=0.5)
+                can_tf = self.tf_buffer.can_transform(
+                    self.robot_base_frame, pstamped.header.frame_id, now_time, timeout=Duration(seconds=0.5)
                 )
             except Exception as e:
                 self.get_logger().warn(f"can_transform check failed for {object_id}: {e}")
-                ok = False
+                can_tf = False
 
-            if not ok:
-                self.get_logger().warn(f"TF not available: {pstamped.header.frame_id} → {self.robot_base_frame} for object {object_id}; will retry later")
+            if not can_tf:
+                self.get_logger().warn(
+                    f"TF not available: {pstamped.header.frame_id} → {self.robot_base_frame} for object {object_id}; will retry later"
+                )
                 continue
 
             try:
@@ -343,6 +361,12 @@ class FoundationPoseGraspBridge(Node):
             qy = transformed.pose.orientation.y
             qz = transformed.pose.orientation.z
             qw = transformed.pose.orientation.w
+
+            # validate numeric results
+            if not all(math.isfinite(v) for v in [tx, ty, tz, qx, qy, qz, qw]):
+                self.get_logger().warn(f"Non-finite transform for object {object_id}; skipping")
+                # leave averaged_ready True so it can be retried later
+                continue
 
             # Euler in degrees
             try:
@@ -376,13 +400,19 @@ class FoundationPoseGraspBridge(Node):
             }
             self.transformed_to_base[object_id] = obj_dict
 
-            payload[f"Object_{object_id}"] = obj_dict
+            # add to payload (build payload before attempting publish)
+            try:
+                payload[f"object_{object_id}"] = obj_dict
+            except Exception as e:
+                self.get_logger().error(f"Failed building payload for {object_id}: {e}")
+                # do not reset averaged flags so we can retry later
+                continue
 
-            # publish TF
+            # publish TF for visualization (use same now_msg for stamp)
             t = TransformStamped()
             t.header.stamp = now_msg
-            t.header.frame_id = self.robot_base_frame
-            t.child_frame_id = f"Object_{object_id}_{name}"
+            t.header.frame_id = self.robot_base_frame.lstrip('/')
+            t.child_frame_id = f"object_{object_id}"
             t.transform.translation.x = float(tx)
             t.transform.translation.y = float(ty)
             t.transform.translation.z = float(tz)
@@ -390,9 +420,11 @@ class FoundationPoseGraspBridge(Node):
             t.transform.rotation.y = float(qy)
             t.transform.rotation.z = float(qz)
             t.transform.rotation.w = float(qw)
+
             try:
+                self.get_logger().debug(f"Sending TF {t.child_frame_id} parent={t.header.frame_id} stamp={t.header.stamp.sec}.{t.header.stamp.nanosec}")
                 self.tf_broadcaster.sendTransform(t)
-                self.get_logger().debug(f"Broadcast TF {t.child_frame_id} at {now_msg.sec}.{now_msg.nanosec}")
+                self.get_logger().debug(f"Sent TF {t.child_frame_id}")
             except Exception as ex:
                 self.get_logger().warn(f"Failed broadcasting TF for {t.child_frame_id}: {ex}")
 
@@ -400,6 +432,7 @@ class FoundationPoseGraspBridge(Node):
             self.averaged_ready[object_id] = False
             self.averaged_pose[object_id] = None
 
+        # publish summary once per timer run
         if payload:
             try:
                 msg = String()
