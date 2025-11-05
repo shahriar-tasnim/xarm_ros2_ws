@@ -17,17 +17,12 @@ def generate_launch_description():
     )
     robot_ip = LaunchConfiguration('robot_ip')
 
-    # Include sub-launches WITHOUT re-including the main launch
+    # Static TF publisher
     join_camera = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(str(pkg_launch_dir / 'join_camera_to_robot_launch.py')),
-        launch_arguments={"use_rviz": "false"}.items()
+        PythonLaunchDescriptionSource(str(pkg_launch_dir / 'join_camera_to_robot_launch.py'))
     )
 
-    delayed_start = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(str(pkg_launch_dir / 'delayed_start_launch.py')),
-        launch_arguments={"use_rviz": "false"}.items()
-    )
-
+    # xArm driver
     xarm_api_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(
             get_package_share_directory('xarm_api'),
@@ -40,13 +35,14 @@ def generate_launch_description():
             'dof': '5',
             'hw_ns': 'xarm',
             'add_gripper': 'true',
-            'add_vacuum_gripper': 'true',
-            'show_rviz': 'true',   # Only this one controls RViz
+            'add_vacuum_gripper': 'False',
+            'show_rviz': 'true',
         }.items()
     )
 
-    delayed_bridge_node = TimerAction(
-        period=15.0,
+    # Bridge node (optionally delayed a few seconds)
+    bridge_node = TimerAction(
+        period=5.0,  # wait 5s to ensure TF and driver are up
         actions=[
             Node(
                 package='foundationpose_bridge',
@@ -59,13 +55,13 @@ def generate_launch_description():
                         '/Current_OBJ_position_2',
                         '/Current_OBJ_position_3'
                     ],
-                    'n_samples': 20,
-                    'camera_frame': 'camera_color_optical_frame',
+                    'n_samples': 3,
+                    #'camera_frame': 'camera_color_optical_frame',
                     'robot_base_frame': 'link_base',
                     'publish_topic': '/transformed_detected_objects',
                     'robot_state_topic': '/xarm/xarm_states',
                     'use_xarm_clients': True,
-                    'broadcast_rate_hz': 10.0,
+                    'broadcast_rate_hz': 30.0,
                     'sample_timeout': 5.0,
                     'robot_ip': robot_ip,
                     'log_level': 'DEBUG'
@@ -81,6 +77,5 @@ def generate_launch_description():
         robot_ip_arg,
         xarm_api_launch,
         join_camera,
-        delayed_start,
-        delayed_bridge_node
+        bridge_node
     ])

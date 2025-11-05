@@ -17,9 +17,9 @@ def generate_launch_description():
     )
     robot_ip = LaunchConfiguration('robot_ip')
 
-    # Static TF publisher
+    # static TF publisher (camera -> base)
     join_camera = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(str(pkg_launch_dir / 'join_camera_to_robot_launch.py'))
+        PythonLaunchDescriptionSource(str(pkg_launch_dir / 'join_camera_to_robot_launch.py')),
     )
 
     # xArm driver
@@ -40,35 +40,37 @@ def generate_launch_description():
         }.items()
     )
 
-    # Bridge node (optionally delayed a few seconds)
+    # params file (package config/foundationpose_params.yaml)
+    pkg_share = get_package_share_directory('foundationpose_bridge')
+    params_file = os.path.join(pkg_share, 'config', 'foundationpose_params.yaml')
+
+    # Bridge node (delayed to ensure TF and driver are up)
     bridge_node = TimerAction(
-        period=5.0,  # wait 5s to ensure TF and driver are up
+        period=5.0, # wait 5s to ensure TF and driver are up
         actions=[
             Node(
                 package='foundationpose_bridge',
                 executable='foundationpose_grasp_bridge',
                 name='foundationpose_grasp_bridge',
                 output='screen',
-                parameters=[{
+                parameters=[params_file, {
                     'foundationpose_topics': [
                         '/Current_OBJ_position_1',
                         '/Current_OBJ_position_2',
                         '/Current_OBJ_position_3'
                     ],
-                    'n_samples': 3,
-                    #'camera_frame': 'camera_color_optical_frame',
                     'robot_base_frame': 'link_base',
-                    'publish_topic': '/transformed_detected_objects',
                     'robot_state_topic': '/xarm/xarm_states',
                     'use_xarm_clients': True,
-                    'broadcast_rate_hz': 10.0,
-                    'sample_timeout': 5.0,
+                    'broadcast_rate_hz': 1.0,
+                    'sample_timeout': 10.0,
                     'robot_ip': robot_ip,
                     'log_level': 'DEBUG'
                 }],
                 remappings=[
                     ('/xarm_gripper/gripper_action', '/xarm_driver/gripper_action'),
                 ],
+                arguments=['--ros-args', '--log-level', 'DEBUG']
             )
         ]
     )

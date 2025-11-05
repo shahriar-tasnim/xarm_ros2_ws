@@ -1,0 +1,24 @@
+foundationpose_grasp_bridge:
+  ros__parameters:
+    # camera / frame settings
+    camera_frame: "camera_link"
+    camera_frame_candidates: ["camera_color_optical_frame", "camera_depth_optical_frame", "camera_color_frame", "camera_link"]
+    robot_base_frame: "link_base"
+
+    # averaging and timing
+    n_samples: 3
+    sample_timeout: 5.0
+    broadcast_rate_hz: 10.0
+    pre_grasp_distance_m: 0.10
+
+    # motion / gripper constants (now configurable)
+    inspection_pose: [0.100155762, -0.017557951, 0.319199799, 3.048767003, -0.504771996, 0.016627996]
+    parallel_pose: [0.298326263, -0.043865643, 0.403236969, -3.121592654, -0.000306009, -0.709524006]
+    drop_box_pre_pose: [0.002136130, -0.244775543, 0.229525467, 3.121592654, -0.113416993, -1.539234002]
+    drop_box_pose: [0.016955828, -0.346687164, 0.172459763, 3.121592654, -0.099458006, -1.499124992]
+
+    gripper_open_meters: 0.085
+    gripper_close_meters: 0.046
+
+    # logging
+    log_level: "DEBUG"
