@@ -124,9 +124,9 @@ class PoseEstimationNode(Node):
         super().__init__('pose_estimation_node')
         
         # ROS subscriptions and publishers
-        self.image_sub = self.create_subscription(Image, '/camera/camera/color/image_raw', self.image_callback, 10)
-        self.depth_sub = self.create_subscription(Image, '/camera/camera/aligned_depth_to_color/image_raw', self.depth_callback, 10)
-        self.info_sub = self.create_subscription(CameraInfo, '/camera/camera/color/camera_info', self.camera_info_callback, 10)
+        self.image_sub = self.create_subscription(Image, '/camera/camera/color/image_raw', self.image_callback, 30)
+        self.depth_sub = self.create_subscription(Image, '/camera/camera/aligned_depth_to_color/image_raw', self.depth_callback, 30)
+        self.info_sub = self.create_subscription(CameraInfo, '/camera/camera/color/camera_info', self.camera_info_callback, 30)
         
         self.bridge = CvBridge()
         self.depth_image = None
@@ -160,8 +160,13 @@ class PoseEstimationNode(Node):
     def image_callback(self, msg):
         self.color_image = self.bridge.imgmsg_to_cv2(msg, "rgb8")
 
+    # def depth_callback(self, msg):
+    #     self.depth_image = self.bridge.imgmsg_to_cv2(msg, "32FC1") / 1e3
+    #     self.process_images()
     def depth_callback(self, msg):
-        self.depth_image = self.bridge.imgmsg_to_cv2(msg, "32FC1") / 1e3
+        # Convert z16 (uint16, mm) to float32 meters
+        depth_mm = self.bridge.imgmsg_to_cv2(msg, "16UC1")
+        self.depth_image = depth_mm.astype(np.float32) / 1000.0
         self.process_images()
 
     def process_images(self):

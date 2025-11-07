@@ -1,7 +1,7 @@
 foundationpose_grasp_bridge:
   ros__parameters:
     # camera / frame settings
-    camera_frame: "camera_link"
+    camera_frame: "camera_color_optical_frame"
     camera_frame_candidates: ["camera_color_optical_frame", "camera_depth_optical_frame", "camera_color_frame", "camera_link"]
     robot_base_frame: "link_base"
 

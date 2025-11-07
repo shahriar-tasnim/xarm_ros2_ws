@@ -18,9 +18,9 @@ def generate_launch_description():
             "0.7181193669041934",
             "0.6958643984326385",
             # parent_frame child_frame
-            "world",
-            "link_base",
-            #"camera_link",
+            # "world",
+            # "link_base",
+            'link_base', 'camera_color_optical_frame'
         ],
         output='screen',
     )
