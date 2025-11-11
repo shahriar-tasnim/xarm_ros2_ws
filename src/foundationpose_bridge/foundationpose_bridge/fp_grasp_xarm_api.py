@@ -5,8 +5,11 @@ from rclpy.node import Node
 import math
 from rclpy.duration import Duration
 from rclpy.time import Time
-from xarm_msgs.srv import GetFloat32List, MoveLine, SetAxis, SetInt16, SetFloat32
+from xarm_msgs.srv import GetFloat32List, MoveCartesian, SetInt16, SetFloat32, SetInt16ById
 from std_msgs.msg import String
+from control_msgs.action import GripperCommand
+from rclpy.action import ActionClient
+from rclpy.action import ActionClient
 import json
 from collections import defaultdict
 import time
@@ -41,20 +44,18 @@ class FoundationPoseGraspXarmApi(Node):
         self.time_out_duration = 5.0
 
         # Clients
-        self.motion_ctrl_client = self.create_client(SetAxis, '/xarm/motion_ctrl')
+        self.motion_ctrl_client = self.create_client(SetInt16ById, '/xarm/motion_enable')
         self.set_mode_client = self.create_client(SetInt16, '/xarm/set_mode')
         self.set_state_client = self.create_client(SetInt16, '/xarm/set_state')
-        self.move_line_client = self.create_client(MoveLine, '/xarm/move_line')
+        self.move_line_client = self.create_client(MoveCartesian, '/xarm/move_cartesian')
         self.gripper_move_client = self.create_client(SetFloat32, '/xarm/set_gripper_position')
         self.gripper_config_client = self.create_client(SetFloat32, '/xarm/set_gripper_speed')
-        self.gripper_enable_client = self.create_client(SetInt16, '/xarm/set_gripper_enable')
+        self.gripper_action_client = ActionClient(self, GripperCommand, '/xarm_gripper/gripper_action')
         self.get_servo_angle_client = self.create_client(GetFloat32List, '/xarm/get_servo_angle')
 
         self.set_motion_ctrl_setup()
         self.set_robot_mode()
         self.set_robot_state()
-        self.enable_gripper()
-        self.configure_gripper()
 
         self.get_logger().info("XArm controller initialized")
 
@@ -152,7 +153,7 @@ class FoundationPoseGraspXarmApi(Node):
         while not self.motion_ctrl_client.wait_for_service(timeout_sec=1.0):
             self.get_logger().info('motion_ctrl service not available, waiting again...')
 
-        req = SetAxis.Request()
+        req = SetInt16ById.Request()
         req.id = id
         req.data = data
 
@@ -194,23 +195,6 @@ class FoundationPoseGraspXarmApi(Node):
             self.get_logger().error('Failed to call set_state service')
         time.sleep(1.0)
 
-    def enable_gripper(self, data=1):
-        while not self.gripper_enable_client.wait_for_service(timeout_sec=1.0):
-            self.get_logger().info('gripper_enable service not available, waiting again...')
-
-        req = SetInt16.Request()
-        req.data = data
-
-        future = self.gripper_enable_client.call_async(req)
-        rclpy.spin_until_future_complete(self, future)
-        if future.result() is not None:
-            if future.result().ret == 0:
-                self.get_logger().info("Gripper enabled successfully")
-            else:
-                self.get_logger().warn(f"Gripper enable returned status: {future.result().ret}")
-        else:
-            self.get_logger().error('Failed to call gripper_enable service')
-        time.sleep(1.0)
 
     def configure_gripper(self):
         while not self.gripper_config_client.wait_for_service(timeout_sec=1.0):
@@ -247,48 +231,62 @@ class FoundationPoseGraspXarmApi(Node):
                 self.get_logger().error(f"Gripper recovery failed with status: {future.result().ret if future.result() else 'None'}")
             time.sleep(1.0)
 
-    def move_gripper(self, pulse_pos):
-        while not self.gripper_move_client.wait_for_service(timeout_sec=1.0):
-            self.get_logger().info('gripper_move service not available, waiting again...')
+    def move_gripper(self, position, max_effort=0.0):
+        goal_msg = GripperCommand.Goal()
+        goal_msg.command.position = float(position)   # target opening
+        goal_msg.command.max_effort = max_effort      # optional force limit
 
-        req = SetFloat32.Request()
-        req.data = float(pulse_pos)
-
-        future = self.gripper_move_client.call_async(req)
+        self.gripper_action_client.wait_for_server()
+        future = self.gripper_action_client.send_goal_async(goal_msg)
         rclpy.spin_until_future_complete(self, future)
-        if future.result() is not None:
-            if future.result().ret != 0:
-                self.get_logger().warn(f"Gripper move returned status: {future.result().ret}")
-                self.handle_gripper_error(future.result().ret)
-            return future.result().ret
-        else:
-            self.get_logger().error('Failed to call gripper_move service')
-            return -99
 
-    def open_gripper(self, pulse_pose):
-        return self.move_gripper(pulse_pose)
+        goal_handle = future.result()
+        if not goal_handle.accepted:
+            self.get_logger().error('Gripper goal rejected')
+            return
 
-    def close_gripper(self, pulse_pose):
-        return self.move_gripper(pulse_pose)
+        result_future = goal_handle.get_result_async()
+        rclpy.spin_until_future_complete(self, result_future)
+        result = result_future.result().result
+        self.get_logger().info(f"Gripper action result: {result}")
+        return result
 
-    def move_line(self, position, velo=160, acc=1000):
+
+    def open_gripper(self, pos=850):
+        return self.move_gripper(pos)
+
+    def close_gripper(self, pos=0):
+        return self.move_gripper(pos)
+
+
+
+    def move_line(self, position, velo=160.0, acc=1000.0):
+        # Ensure robot mode/state are set before motion
         self.set_robot_mode()
         self.set_robot_state()
 
         while not self.move_line_client.wait_for_service(timeout_sec=1.0):
-            self.get_logger().info('move_line service not available, waiting again...')
+            self.get_logger().info('move_cartesian service not available, waiting again...')
 
-        req = MoveLine.Request()
-        req.pose = position
-        req.mvvelo = float(velo)
-        req.mvacc = float(acc)
+        req = MoveCartesian.Request()
+        req.pose = [float(p) for p in position]   # [x, y, z, roll, pitch, yaw]
+        req.speed = float(velo)                   # mm/s
+        req.acc = float(acc)                      # mm/s^2
+        req.mvtime = 0.0                          # optional, leave 0
+        req.wait = True                           # block until done
+        req.timeout = -1.0                        # no timeout
+        req.radius = -1.0                         # no blending
+        req.is_tool_coord = False                 # Cartesian in base frame
+        req.relative = False                      # absolute motion
+        req.motion_type = 0                       # default linear planning
 
         future = self.move_line_client.call_async(req)
         rclpy.spin_until_future_complete(self, future)
         if future.result() is not None:
             self.get_logger().info(future.result().message)
         else:
-            self.get_logger().error('Failed to call move_line service')
+            self.get_logger().error('Failed to call move_cartesian service')
+
 
     def main_callback(self):
         if self.ready_to_grasp:

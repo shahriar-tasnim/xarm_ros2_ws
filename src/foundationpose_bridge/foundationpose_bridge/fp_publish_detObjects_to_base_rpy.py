@@ -48,13 +48,36 @@ class FoundationPosePublishDetObjectsToBaseRpy(Node):
         self.tf_broadcaster = tf2_ros.TransformBroadcaster(self)
 
         # Subscribers
-        self.detected_objects_sub = self.create_subscription(
-            PoseArray,
+        # self.detected_objects_sub = self.create_subscription(
+        #     PoseArray,
+        #     '/Current_OBJ_position_1',
+        #     self.detected_objects_callback,
+        #     10
+        # )
+
+
+        self.obj1_sub = self.create_subscription(
+            PoseStamped,
             '/Current_OBJ_position_1',
-            self.detected_objects_callback,
+            lambda msg: self.detected_objects_callback(msg, "crazyflie"),
             10
         )
-        self.xarm_status_sub = self.create_subscription(
+
+        self.obj2_sub = self.create_subscription(
+            PoseStamped,
+            '/Current_OBJ_position_2',
+            lambda msg: self.detected_objects_callback(msg, "multimeter"),
+            10
+        )
+
+        self.obj3_sub = self.create_subscription(
+            PoseStamped,
+            '/Current_OBJ_position_3',
+            lambda msg: self.detected_objects_callback(msg, "hard_candy"),
+            10
+        )
+
+                self.xarm_status_sub = self.create_subscription(
             RobotMsg,
             '/xarm/xarm_states',
             self.foundationpose_xArm_status_callback,
@@ -81,7 +104,9 @@ class FoundationPosePublishDetObjectsToBaseRpy(Node):
         else:
             self.is_robot_in_motion = False
 
-    def detected_objects_callback(self, msg):
+    #def detected_objects_callback(self, msg):
+    def detected_objects_callback(self, msg: PoseStamped, obj_key: str):
+
         """Callback function to receive the Detected Objects pose from the topic"""
         if not self.is_robot_in_motion:
             if msg.header.stamp > self.last_msg_time + Duration(seconds=self.time_out_duration):
