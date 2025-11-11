@@ -3,11 +3,18 @@
 <package format="3">
   <name>foundationpose_bridge</name>
   <version>0.0.0</version>
-  <description>Bridge between FoundationPose and xArm for grasping.</description>
-  <maintainer email="your_email@example.com">your_name</maintainer>
+  <description>TODO: Package description</description>
+  <maintainer email="stchowdhury11@gmail.com">stasnim</maintainer>
   <license>TODO: License declaration</license>
-
+  
   <buildtool_depend>ament_python</buildtool_depend>
+  
+  <test_depend>ament_copyright</test_depend>
+  <test_depend>ament_flake8</test_depend>
+  <test_depend>ament_pep257</test_depend>
+  <test_depend>python3-pytest</test_depend>
+  <exec_depend>launch_ros</exec_depend>
+
 
   <exec_depend>rclpy</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
@@ -15,16 +22,11 @@
   <exec_depend>control_msgs</exec_depend>
   <exec_depend>tf2_ros</exec_depend>
   <exec_depend>tf2_geometry_msgs</exec_depend>
+  <exec_depend>python3-tf-transformations</exec_depend>
 
-
-
-  <test_depend>ament_copyright</test_depend>
-  <test_depend>ament_flake8</test_depend>
-  <test_depend>ament_pep257</test_depend>
-  <test_depend>python3-pytest</test_depend>
-  <exec_depend>launch_ros</exec_depend>
 
   <export>
     <build_type>ament_python</build_type>
+
   </export>
 </package>
