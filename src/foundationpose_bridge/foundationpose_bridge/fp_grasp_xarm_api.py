@@ -3,10 +3,12 @@
 import rclpy
 from rclpy.node import Node
 import math
+import tf2_geometry_msgs
 from rclpy.duration import Duration
 from rclpy.time import Time
 from xarm_msgs.srv import GetFloat32List, MoveCartesian, SetInt16, SetFloat32, SetInt16ById
 from std_msgs.msg import String
+from geometry_msgs.msg import PoseStamped
 from control_msgs.action import GripperCommand
 from rclpy.action import ActionClient
 from rclpy.action import ActionClient
@@ -47,11 +49,12 @@ class FoundationPoseGraspXarmApi(Node):
         self.motion_ctrl_client = self.create_client(SetInt16ById, '/xarm/motion_enable')
         self.set_mode_client = self.create_client(SetInt16, '/xarm/set_mode')
         self.set_state_client = self.create_client(SetInt16, '/xarm/set_state')
-        self.move_line_client = self.create_client(MoveCartesian, '/xarm/move_cartesian')
+        self.move_line_client = self.create_client(MoveCartesian, '/xarm/set_position')
         self.gripper_move_client = self.create_client(SetFloat32, '/xarm/set_gripper_position')
         self.gripper_config_client = self.create_client(SetFloat32, '/xarm/set_gripper_speed')
         self.gripper_action_client = ActionClient(self, GripperCommand, '/xarm_gripper/gripper_action')
         self.get_servo_angle_client = self.create_client(GetFloat32List, '/xarm/get_servo_angle')
+        
 
         self.set_motion_ctrl_setup()
         self.set_robot_mode()
@@ -59,7 +62,7 @@ class FoundationPoseGraspXarmApi(Node):
 
         self.get_logger().info("XArm controller initialized")
 
-        self.close_gripper(0)
+        self.close_gripper(200)
         time.sleep(1)
         self.open_gripper(850)
         time.sleep(1)
@@ -75,7 +78,7 @@ class FoundationPoseGraspXarmApi(Node):
 
         # Subscriber
         self.detected_objects_sub = self.create_subscription(
-            String,
+            PoseStamped,
             '/transformed_detected_objects',
             self.transformed_detObjects_callback,
             10
@@ -260,7 +263,7 @@ class FoundationPoseGraspXarmApi(Node):
 
 
 
-    def move_line(self, position, velo=160.0, acc=1000.0):
+    def move_line(self, position, velo=60.0, acc=100.0):
         # Ensure robot mode/state are set before motion
         self.set_robot_mode()
         self.set_robot_state()

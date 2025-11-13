@@ -31,28 +31,49 @@ def generate_launch_description():
         description='Whether to add gripper'
     )
 
-    # Include xArm MoveIt real move launch for xArm5
-    xarm_moveit_launch = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource([
-            PathJoinSubstitution([FindPackageShare('xarm_moveit_config'), 'launch', 'xarm5_moveit_realmove.launch.py'])
-        ]),
+    # # Include xArm MoveIt real move launch for xArm5
+    # xarm_moveit_launch = IncludeLaunchDescription(
+    #     PythonLaunchDescriptionSource([
+    #         PathJoinSubstitution([FindPackageShare('xarm_moveit_config'), 'launch', 'xarm5_moveit_realmove.launch.py'])
+    #     ]),
+    #     launch_arguments={
+    #         'robot_ip': robot_ip,
+    #         'dof': dof,
+    #         'add_gripper': add_gripper,
+    #         # Add other params if needed, e.g., 'hw_ns': 'xarm', 'ros2_control_plugin': 'uf_robot_hardware/UFRobotSystemHardware'
+    #     }.items()
+    # )
+
+
+        # xArm driver
+    xarm_api_launch = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(os.path.join(
+            get_package_share_directory('xarm_api'),
+            'launch',
+            'xarm5_driver.launch.py'
+        )),
         launch_arguments={
             'robot_ip': robot_ip,
-            'dof': dof,
-            'add_gripper': add_gripper,
-            # Add other params if needed, e.g., 'hw_ns': 'xarm', 'ros2_control_plugin': 'uf_robot_hardware/UFRobotSystemHardware'
+            'report_type': 'rich',
+            'dof': '5',
+            'hw_ns': 'xarm',
+            'add_gripper': 'true',
+            'add_vacuum_gripper': 'False',
+            'show_rviz': 'true',
+            
         }.items()
     )
+
 
     # Static TF publisher for camera to end-effector
     static_tf_publisher = Node(
         package='tf2_ros',
         executable='static_transform_publisher',
-        name='camera_to_eef_tf',
+        name='camera_to_base_tf',
         arguments=[
-            '--x', '0.069', '--y', '0.036', '--z', '0.016',
-            '--qx', '0.002', '--qy', '0.008', '--qz', '0.718', '--qw', '0.696',
-            '--frame-id', 'link_eef', '--child-frame-id', 'camera_link'
+            '0.069', '0.036', '0.016',
+            '0.002', '0.008', '0.718', '0.696',
+            'link_base', 'camera_link'
         ],
         output='screen'
     )
@@ -77,7 +98,8 @@ def generate_launch_description():
         declare_robot_ip,
         declare_dof,
         declare_add_gripper,
-        xarm_moveit_launch,
+        #xarm_moveit_launch,
+        xarm_api_launch,
         static_tf_publisher,
         det_objects_node,
         grasp_api_node

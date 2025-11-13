@@ -24,8 +24,8 @@ class FoundationPosePublishDetObjectsToBaseRpy(Node):
         super().__init__('detObjects_to_base_rpy')
 
         # Constants
-        self.TARGET_FRAME = '/link_base'
-        self.CAMERA_FRAME = '/camera_color_optical_frame'
+        self.TARGET_FRAME = "link_base"
+        self.CAMERA_FRAME = "camera_link"
         self.N_SAMPLES = 5
 
         # Global variables as class attributes
@@ -77,7 +77,7 @@ class FoundationPosePublishDetObjectsToBaseRpy(Node):
             10
         )
 
-        self.pub = self.create_publisher(String, '/transformed_detected_objects', 10)
+        self.pub = self.create_publisher(PoseStamped, '/transformed_detected_objects', 10)
 
         self.timer = self.create_timer(0.1, self.main_callback)
 
@@ -158,7 +158,7 @@ class FoundationPosePublishDetObjectsToBaseRpy(Node):
                     # Check if transform is available (wait up to 0.5 seconds)
                     if not self.tf_buffer.can_transform(
                         self.TARGET_FRAME, self.CAMERA_FRAME, Time(),
-                        timeout=Duration(seconds=0.5)
+                        timeout=Duration(seconds=5.0)
                     ):
                         self.get_logger().warn(
                             f"Transform not available yet between {self.TARGET_FRAME} and {self.CAMERA_FRAME}. Waiting..."
@@ -237,8 +237,22 @@ class FoundationPosePublishDetObjectsToBaseRpy(Node):
 
                         self.tf_broadcaster.send_transform(transform_stamped)
 
+                        # NEW: publish PoseStamped instead of JSON string
+                        pose_msg = PoseStamped()
+                        pose_msg.header.stamp = self.get_clock().now().to_msg()
+                        pose_msg.header.frame_id = self.TARGET_FRAME
+                        pose_msg.pose.position.x = obj_data["X"]
+                        pose_msg.pose.position.y = obj_data["Y"]
+                        pose_msg.pose.position.z = obj_data["Z"]
+                        pose_msg.pose.orientation.x = obj_data["dX"]
+                        pose_msg.pose.orientation.y = obj_data["dY"]
+                        pose_msg.pose.orientation.z = obj_data["dZ"]
+                        pose_msg.pose.orientation.w = obj_data["dW"]
+
+                        self.pose_pub.publish(pose_msg)
+
                     # Publish JSON string of all transformed objects
-                    self.pub.publish(String(data=json.dumps(self.transformed_detected_objects_to_base)))
+                    #self.pub.publish(String(data=json.dumps(self.transformed_detected_objects_to_base)))
 
             except (tf2_ros.LookupException, tf2_ros.ConnectivityException, tf2_ros.ExtrapolationException) as e:
                 self.get_logger().warn(
