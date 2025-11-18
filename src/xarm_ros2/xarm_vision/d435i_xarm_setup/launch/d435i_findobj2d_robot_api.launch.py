@@ -18,7 +18,7 @@ from launch_ros.substitutions import FindPackageShare
 def launch_setup(context, *args, **kwargs):
     robot_ip = LaunchConfiguration('robot_ip')
     robot_type = LaunchConfiguration('robot_type')
-    dof = LaunchConfiguration('dof', default=6)
+    dof = LaunchConfiguration('dof', default='5')
     hw_ns = LaunchConfiguration('hw_ns', default='')
     calib_filename = LaunchConfiguration('calib_filename', default='')
 
@@ -28,7 +28,7 @@ def launch_setup(context, *args, **kwargs):
     if hw_ns == '':
         hw_ns = 'xarm' if robot_type == 'xarm' else 'ufactory'
     if robot_type == 'lite' or robot_type == 'uf850':
-        dof = '6'
+        dof = '5'
     calib_filename = calib_filename.perform(context)
     if calib_filename == '':
         calib_filename = '{}_rs_on_hand_calibration'.format(robot_type)
@@ -39,7 +39,7 @@ def launch_setup(context, *args, **kwargs):
         PythonLaunchDescriptionSource(PathJoinSubstitution([FindPackageShare('realsense2_camera'), 'launch', 'rs_launch.py'])),
         launch_arguments={
             'publish_tf': 'false',
-            'align_depth.enable': 'true',
+            'align_depth.enable': 'false',
             # 'camera_name': 'D435i',
             # 'camera_namespace': 'camera',
         }.items(),
@@ -72,6 +72,8 @@ def launch_setup(context, *args, **kwargs):
             'add_gripper': 'true' if robot_type != 'lite' else 'false',
             'add_vacuum_gripper': 'true' if robot_type == 'lite' else 'false',
             'limited': 'false',
+            'show_rviz': 'false', #optonal
+
         }.items(),
     )
 

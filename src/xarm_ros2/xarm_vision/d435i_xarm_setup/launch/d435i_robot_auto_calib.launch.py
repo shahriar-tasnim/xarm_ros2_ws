@@ -17,7 +17,7 @@ from launch_ros.substitutions import FindPackageShare
 
 def launch_setup(context, *args, **kwargs):
     robot_ip = LaunchConfiguration('robot_ip')
-    robot_type = LaunchConfiguration('robot_type')
+    robot_type = LaunchConfiguration('robot_type',default='xarm')
     dof = LaunchConfiguration('dof', default=5)
     hw_ns = LaunchConfiguration('hw_ns', default='')
     marker_size = LaunchConfiguration('marker_size', default=0.1)
@@ -62,7 +62,7 @@ def launch_setup(context, *args, **kwargs):
         ],
     )
 
-    robot_moveit_fake_launch = IncludeLaunchDescription(
+    robot_moveit_launch = IncludeLaunchDescription(
         # PythonLaunchDescriptionSource(PathJoinSubstitution([FindPackageShare('xarm_moveit_config'), 'launch', '_robot_moveit_fake.launch.py'])),
         PythonLaunchDescriptionSource(PathJoinSubstitution([FindPackageShare('xarm_moveit_config'), 'launch', '_robot_moveit_realmove.launch.py'])),
         launch_arguments={
@@ -86,10 +86,10 @@ def launch_setup(context, *args, **kwargs):
             'tracking_marker_frame': 'camera_marker',
             'robot_base_frame': 'link_base',
             'robot_effector_frame': 'link_eef',
-            # 'move_group_namespace': '/',
-            # 'move_group': '{}{}'.format(robot_type, dof if robot_type != 'uf850' else ''),
+            'move_group_namespace': '/',
+            'move_group': '{}{}'.format(robot_type, dof if robot_type != 'uf850' else ''),
             # 'freehand_robot_movement': 'true'
-            # 'automatic_robot_movement': 'true'
+             'automatic_robot_movement': 'true'
         }.items(),
     )
 
@@ -103,7 +103,7 @@ def launch_setup(context, *args, **kwargs):
     return [
         rs_camera_launch,
         aruco_single,
-        robot_moveit_fake_launch,
+        robot_moveit_launch,
         easy_handeye_calib_launch,
         recognition_view
     ]

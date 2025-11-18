@@ -34,11 +34,11 @@ class FoundationPoseGraspXarmApi(Node):
         self.DROP_BOX_POSITION_STATE_2 = [17.4, -231.2, 208, math.radians(180), math.radians(-1), math.radians(-85.7)]
 
         # Variables
-        self.prev_seq_n_det_objs = 0
+        #self.prev_seq_n_det_objs = 
         self.number_of_detected_objects = 0
         self.transformed_detected_objects_to_base = defaultdict(dict)
         self.grspbl_dtObjs = defaultdict(dict)
-        self.new_trnsfrd_dtObjs_rcvd = False
+        #self.new_trnsfrd_dtObjs_rcvd = False
         self.ready_to_grasp = False
         self.is_robot_in_motion = False
         self.num_objs_to_grasp = 0
@@ -78,7 +78,7 @@ class FoundationPoseGraspXarmApi(Node):
 
         # Subscriber
         self.detected_objects_sub = self.create_subscription(
-            PoseStamped,
+            String,
             '/transformed_detected_objects',
             self.transformed_detObjects_callback,
             10
@@ -96,8 +96,6 @@ class FoundationPoseGraspXarmApi(Node):
             time_since_last_msg = (self.get_clock().now() - self.last_msg_time).to_sec()
             if time_since_last_msg > self.time_out_duration:
                 self.number_of_detected_objects = 0
-                self.new_trnsfrd_dtObjs_rcvd = False
-                self.prev_seq_n_det_objs = 0
                 self.transformed_detected_objects_to_base = defaultdict(dict)
                 self.grspbl_dtObjs = defaultdict(dict)
                 self.ready_to_grasp = False
@@ -106,51 +104,35 @@ class FoundationPoseGraspXarmApi(Node):
         elif self.is_robot_in_motion:
             self.get_logger().info("Robot is in motion.")
 
-    def transformed_detObjects_callback(self, msg):
-        """Callback function to receive the Transfered Detected Objects the topic"""
+    def transformed_detObjects_callback(self, msg: String):
         if not self.is_robot_in_motion:
             self.last_msg_time = self.get_clock().now()
             transformed_detected_objects_to_base = json.loads(msg.data)
             self.number_of_detected_objects = len(transformed_detected_objects_to_base)
 
-            if self.number_of_detected_objects != self.prev_seq_n_det_objs:
-                self.new_trnsfrd_dtObjs_rcvd = True
-                self.get_logger().info(f"Received {self.number_of_detected_objects} Objects in frame.")
-                self.prev_seq_n_det_objs = self.number_of_detected_objects
+            self.get_logger().info(f"Received {self.number_of_detected_objects} transformed objects.")
 
-                self.grspbl_dtObjs = {
-                    f"Object_{i}": {
-                        "Name": None,
-                        "X": 0.0, "Y": 0.0, "Z": 0.0,
-                        "Roll": 0.0, "Pitch": 0.0, "Yaw": 0.0
+            self.grspbl_dtObjs = {}
+            counter = 0
+            self.num_objs_to_grasp = 0
+            for i in range(1, self.number_of_detected_objects + 1):
+                obj_in = transformed_detected_objects_to_base[f"Object_{i}"]
+                if obj_in["Grasp"]:
+                    obj_out = f"Object_{counter + 1}"
+                    self.grspbl_dtObjs[obj_out] = {
+                        "Name": obj_in["Name"],
+                        "X": obj_in["X"] * 1000,  # m → mm
+                        "Y": obj_in["Y"] * 1000,
+                        "Z": obj_in["Z"] * 1000,
+                        "Roll": math.radians(obj_in["Roll"]),
+                        "Pitch": math.radians(obj_in["Pitch"]),
+                        "Yaw": math.radians(obj_in["Yaw"])
                     }
-                    for i in range(1, self.number_of_detected_objects + 1)
-                }
-
-            else:
-                if self.new_trnsfrd_dtObjs_rcvd:
-                    counter = 0
-                    self.num_objs_to_grasp = 0
-                    for i in range(self.number_of_detected_objects):
-                        if transformed_detected_objects_to_base[f"Object_{i+1}"]["Grasp"]:
-                            self.grspbl_dtObjs[f"Object_{counter+1}"]["Name"] = transformed_detected_objects_to_base[f"Object_{i+1}"]["Name"]
-                            self.grspbl_dtObjs[f"Object_{counter+1}"]["X"] = transformed_detected_objects_to_base[f"Object_{i+1}"]["X"] * 1000
-                            self.grspbl_dtObjs[f"Object_{counter+1}"]["Y"] = transformed_detected_objects_to_base[f"Object_{i+1}"]["Y"] * 1000
-                            self.grspbl_dtObjs[f"Object_{counter+1}"]["Z"] = transformed_detected_objects_to_base[f"Object_{i+1}"]["Z"] * 1000
-
-                            self.grspbl_dtObjs[f"Object_{counter+1}"]["Roll"] = math.radians(transformed_detected_objects_to_base[f"Object_{i+1}"]["Roll"])
-                            self.grspbl_dtObjs[f"Object_{counter+1}"]["Pitch"] = math.radians(transformed_detected_objects_to_base[f"Object_{i+1}"]["Pitch"])
-                            self.grspbl_dtObjs[f"Object_{counter+1}"]["Yaw"] = math.radians(transformed_detected_objects_to_base[f"Object_{i+1}"]["Yaw"])
-
-                            self.get_logger().info(f"Object_{str(counter+1)}: {self.grspbl_dtObjs['Object_'+str(counter+1)]}")
-                            self.ready_to_grasp = True
-                            counter += 1
-                            self.num_objs_to_grasp += 1
-                            break  # comment this line if you want continous grasping
-                        else:
-                            self.get_logger().info(f'Object_{str(i+1)}: {transformed_detected_objects_to_base["Object_"+str(i+1)]["Name"]} Cannot be grasped.')
-
-                    self.new_trnsfrd_dtObjs_rcvd = False
+                    self.get_logger().info(f"{obj_out}: {self.grspbl_dtObjs[obj_out]}")
+                    counter += 1
+            self.num_objs_to_grasp = counter
+            if self.num_objs_to_grasp > 0:
+                self.ready_to_grasp = True
 
     def set_motion_ctrl_setup(self, id=8, data=1):
         while not self.motion_ctrl_client.wait_for_service(timeout_sec=1.0):
@@ -304,7 +286,7 @@ class FoundationPoseGraspXarmApi(Node):
                 self.move_line([self.grspbl_dtObjs[f"Object_{i+1}"]["X"] + self.OBJConfigs[self.grspbl_dtObjs[f"Object_{i+1}"]["Name"]]["x_offset"],
                                 self.grspbl_dtObjs[f"Object_{i+1}"]["Y"] + self.OBJConfigs[self.grspbl_dtObjs[f"Object_{i+1}"]["Name"]]["y_offset"],
                                 self.OBJConfigs[self.grspbl_dtObjs[f"Object_{i+1}"]["Name"]]["Z"],
-                                self.grspbl_dtObjs[f"Object_{i+1}"]["Roll"], self.grspbl_dtObjs[f"Object_{i+1}"]["Pitch"], self.grspbl_dtObjs[f"Object_{i+1}"]["Yaw"]], velo=16, acc=100)
+                                self.grspbl_dtObjs[f"Object_{i+1}"]["Roll"], self.grspbl_dtObjs[f"Object_{i+1}"]["Pitch"], self.grspbl_dtObjs[f"Object_{i+1}"]["Yaw"]], velo=20, acc=150)
 
                 self.close_gripper(self.OBJConfigs[self.grspbl_dtObjs[f"Object_{i+1}"]["Name"]]["GRASP"])
                 self.move_line(self.PARALLEL_POSITION)
