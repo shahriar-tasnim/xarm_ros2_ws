@@ -17,11 +17,11 @@ from launch_ros.substitutions import FindPackageShare
 
 def launch_setup(context, *args, **kwargs):
     robot_ip = LaunchConfiguration('robot_ip')
-    robot_type = LaunchConfiguration('robot_type',default='xarm')
-    dof = LaunchConfiguration('dof', default=5)
+    robot_type = LaunchConfiguration('robot_type')
+    dof = LaunchConfiguration('dof', default=6)
     hw_ns = LaunchConfiguration('hw_ns', default='')
-    marker_size = LaunchConfiguration('marker_size', default=0.1)
-    marker_id = LaunchConfiguration('marker_id', default=10)
+    marker_size = LaunchConfiguration('marker_size', default=0.15)
+    marker_id = LaunchConfiguration('marker_id', default=398)
 
     robot_type = robot_type.perform(context)
     dof = dof.perform(context)
@@ -29,7 +29,7 @@ def launch_setup(context, *args, **kwargs):
     if hw_ns == '':
         hw_ns = 'xarm' if robot_type == 'xarm' else 'ufactory'
     if robot_type == 'lite' or robot_type == 'uf850':
-        dof = '5'
+        dof = '6'
     
     calib_filename = '{}_rs_on_hand_calibration'.format(robot_type)
 
@@ -62,7 +62,7 @@ def launch_setup(context, *args, **kwargs):
         ],
     )
 
-    robot_moveit_launch = IncludeLaunchDescription(
+    robot_moveit_fake_launch = IncludeLaunchDescription(
         # PythonLaunchDescriptionSource(PathJoinSubstitution([FindPackageShare('xarm_moveit_config'), 'launch', '_robot_moveit_fake.launch.py'])),
         PythonLaunchDescriptionSource(PathJoinSubstitution([FindPackageShare('xarm_moveit_config'), 'launch', '_robot_moveit_realmove.launch.py'])),
         launch_arguments={
@@ -86,10 +86,10 @@ def launch_setup(context, *args, **kwargs):
             'tracking_marker_frame': 'camera_marker',
             'robot_base_frame': 'link_base',
             'robot_effector_frame': 'link_eef',
-            'move_group_namespace': '/',
-            'move_group': '{}{}'.format(robot_type, dof if robot_type != 'uf850' else ''),
+            # 'move_group_namespace': '/',
+            # 'move_group': '{}{}'.format(robot_type, dof if robot_type != 'uf850' else ''),
             # 'freehand_robot_movement': 'true'
-             'automatic_robot_movement': 'true'
+            # 'automatic_robot_movement': 'true'
         }.items(),
     )
 
@@ -103,7 +103,7 @@ def launch_setup(context, *args, **kwargs):
     return [
         rs_camera_launch,
         aruco_single,
-        robot_moveit_launch,
+        robot_moveit_fake_launch,
         easy_handeye_calib_launch,
         recognition_view
     ]

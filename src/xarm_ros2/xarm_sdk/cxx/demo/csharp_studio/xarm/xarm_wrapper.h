@@ -152,7 +152,7 @@ namespace XArmWrapper {
   extern "C" __declspec(dllexport) int __stdcall set_tgpio_modbus_baudrate(int baud, int instance_id = -1);
   extern "C" __declspec(dllexport) int __stdcall get_tgpio_modbus_baudrate(int *baud, int instance_id = -1);
   extern "C" __declspec(dllexport) int __stdcall getset_tgpio_modbus_data(unsigned char *modbus_data, int modbus_length, unsigned char *ret_data, int ret_length, unsigned char host_id = 9, bool is_transparent_transmission = false, bool use_503_port = false, int instance_id = -1);
-  extern "C" __declspec(dllexport) int __stdcall set_tgpio_modbus_use_503_port(bool use_503_port = true, int instance_id = -1);
+  extern "C" __declspec(dllexport) int __stdcall set_rs485_use_503_port(bool use_503_port = true, int instance_id = -1);
   extern "C" __declspec(dllexport) int __stdcall set_self_collision_detection(bool on, int instance_id = -1);
   extern "C" __declspec(dllexport) int __stdcall set_simulation_robot(bool on, int instance_id = -1);
   extern "C" __declspec(dllexport) int __stdcall vc_set_joint_velocity(fp32 speeds[7], bool is_sync = true, fp32 duration = -1.0, int instance_id = -1);
@@ -233,11 +233,15 @@ namespace XArmWrapper {
   extern "C" __declspec(dllexport) int __stdcall set_ft_collision_threshold(float thresholds[6], int instance_id = -1);
   extern "C" __declspec(dllexport) int __stdcall set_ft_collision_reb_distance(float distances[6], int instance_id = -1);
   extern "C" __declspec(dllexport) int __stdcall set_ft_admittance_ctrl_threshold(float thresholds[6], int instance_id = -1);
+  extern "C" __declspec(dllexport) int __stdcall set_external_device_monitor_params(int dev_type, int frequency, int instance_id = -1);
+  extern "C" __declspec(dllexport) int __stdcall set_tgpio_monitor_params(int io_type, int frequency, int instance_id = -1);
   extern "C" __declspec(dllexport) int __stdcall get_ft_collision_detection(int *on_off, int instance_id = -1);
   extern "C" __declspec(dllexport) int __stdcall get_ft_collision_rebound(int *on_off, int instance_id = -1);
   extern "C" __declspec(dllexport) int __stdcall get_ft_collision_threshold(float thresholds[6], int instance_id = -1);
   extern "C" __declspec(dllexport) int __stdcall get_ft_collision_reb_distance(float distances[6], int instance_id = -1);
   extern "C" __declspec(dllexport) int __stdcall get_ft_admittance_ctrl_threshold(float thresholds[6], int instance_id = -1);
+  extern "C" __declspec(dllexport) int __stdcall get_external_device_monitor_params(int params[2], int instance_id = -1);
+  extern "C" __declspec(dllexport) int __stdcall get_tgpio_monitor_params(int params[2], int instance_id = -1);
 
   /* modbus tcp func_code: 0x01 */
   extern "C" __declspec(dllexport) int __stdcall read_coil_bits(unsigned short addr, unsigned short quantity, unsigned char *bits, int instance_id = -1);

@@ -14,7 +14,7 @@ from launch_ros.actions import Node
 
 def launch_setup(context, *args, **kwargs):
     calib_filename = LaunchConfiguration('calib_filename', default='')
-    calib_filepath: '~/.ros2/easy_handeye2/calibrations/{calib_filename}.calib'  # yaml format
+    # calib_filepath: '~/.ros2/easy_handeye2/calibrations/{calib_filename}.calib'  # yaml format
 
     calib_filename = calib_filename.perform(context)
     if calib_filename == '':
