@@ -1,4 +1,10 @@
+
+
 #!/usr/bin/env python3
+# ROS2 Humble port of dope_publish_detObjects_to_base_rpy.py with minimal logic changes
+
+#!/usr/bin/env python3
+# ROS2 Humble port of dope_publish_detObjects_to_base_rpy.py with minimal logic changes
 
 import rclpy
 import math
@@ -12,23 +18,23 @@ from rclpy.duration import Duration
 from rclpy.clock import Clock, ClockType
 from tf_transformations import euler_from_quaternion
 from geometry_msgs.msg import PoseStamped, TransformStamped, PoseArray
-import tf2_geometry_msgs
+from vision_msgs.msg import Detection3DArray
 from xarm_msgs.msg import RobotMsg
+
 from collections import defaultdict
 from std_msgs.msg import String
 
 
+# Constants
+TARGET_FRAME = 'link_base'
+CAMERA_FRAME = 'camera_color_optical_frame'
+N_SAMPLES = 10
 
-class FoundationPosePublishDetObjectsToBaseRpy(Node):
+class DetObjectsToBase(Node):
     def __init__(self):
-        super().__init__('fp_publish_detObjects_to_base_rpy')
+        super().__init__('detObjects_to_base_rpy')
 
-        # Constants
-        self.TARGET_FRAME = "/link_base"
-        self.CAMERA_FRAME = "/camera_color_optical_frame"
-        self.N_SAMPLES = 10
-
-        # Global variables as class attributes
+        # State
         self.prev_seq_n_det_objs = 0
         self.number_of_detected_objects = 0
         self.detected_objects = defaultdict(dict)
@@ -36,54 +42,51 @@ class FoundationPosePublishDetObjectsToBaseRpy(Node):
         self.new_det_objects_pose_received = False
         self.are_new_det_objects_transformed_to_base = False
         self.det_objects_pose_available = False
-        #self.class_ids_to_obj_names = {1: "crazyflie", 2: "multimeter", 3: "hard_candy"}
+        self.last_msg_time = 0
 
-        self.declare_parameter('object_order', 
-            ['crazyflie','multimeter', 'hard_candy']
-        )
-        self.object_order = self.get_parameter('object_order').value
+        self.class_ids_to_obj_names = {
+            1: "crazyflie",
+            2: "multimeter",
+            3: "hard_candy",
+        }
 
+        # In __init__
         self.is_robot_in_motion = False
         #self.last_msg_time = Time(seconds=1743184407)
-        self.last_msg_time = Time(clock_type=ClockType.ROS_TIME)
-        self.time_out_duration = 5.0
+        self.last_msg_time = self.get_clock().now()
+        #self.last_msg_time = self.get_clock().now()  # Better than Time(clock_type=ClockType.ROS_TIME) – uses node's clock directly
+        self.time_out_duration = Duration(seconds=30.0)
 
-        # TF setup
+        # TF2
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         self.tf_broadcaster = tf2_ros.TransformBroadcaster(self)
 
-        # Subscribers
-        # self.detected_objects_sub = self.create_subscription(
-        #     PoseArray,
-        #     '/Current_OBJ_position_1',
-        #     self.detected_objects_callback,
-        #     10
-        # )
+        # Subs
+        self.create_subscription(Detection3DArray, '/pose_estimation/detected_objects',self.detected_objects_callback, 10)
 
-        for idx, name in enumerate(self.object_order, start=1):
-            topic = f"/Current_OBJ_position_{idx}"
-            self.create_subscription(
-                PoseStamped,
-                topic,
-                lambda msg, obj_key=name: self.detected_objects_callback(msg, obj_key),
-                10
-            )
+        # for idx, name in enumerate(self.class_ids_to_obj_names.values(), start=1):
+        #     topic = f"/Current_OBJ_position_{idx}"
+        #     self.create_subscription(
+        #         PoseStamped,
+        #         topic,
+        #         partial(self.detected_objects_callback, obj_key=name),
+        #         10
+        #     )
 
-        self.xarm_status_sub = self.create_subscription(
-            RobotMsg,
-            '/xarm/xarm_states',
-            self.foundationpose_xArm_status_callback,
-            10
-        )
+        self.create_subscription(RobotMsg, '/xarm/xarm_states', self.dope_xArm_status_callback, 10)
 
-        self.pub = self.create_publisher(String, '/transformed_detected_objects', 10) 
-        self.new_transformed = False  # Add flag for changes
+        # Pub
+        self.pub = self.create_publisher(String, '/transformed_detected_objects', 10)
 
-        self.timer = self.create_timer(0.1, self.main_callback)
+        # Timer (optional place to do periodic work if needed)
+        # self.create_timer(0.5, self.check_timeout)  # disabled to match original behavior
 
+        self.get_logger().info("detObjects_to_base_rpy node initialized")
 
-    def foundationpose_xArm_status_callback(self, msg):
+    def dope_xArm_status_callback(self, msg: RobotMsg):
+        # Replicates original semantics:
+        # if msg.state != 2 => robot in motion; else idle
         if msg.state != 2:
             self.is_robot_in_motion = True
             self.number_of_detected_objects = 0
@@ -93,170 +96,220 @@ class FoundationPosePublishDetObjectsToBaseRpy(Node):
             self.prev_seq_n_det_objs = 0
             self.detected_objects = defaultdict(dict)
             self.transformed_detected_objects_to_base = defaultdict(dict)
-            self.last_msg_time = msg.header.stamp
+            self.last_msg_time = Time.from_msg(msg.header.stamp)
         else:
             self.is_robot_in_motion = False
 
-    def detected_objects_callback(self, msg: PoseStamped, obj_key: str):
-        """Callback function to receive a single Detected Object pose from PoseStamped topic"""
-        if not self.is_robot_in_motion:
-            # Only process if enough time has passed since last message
-            msg_time = Time.from_msg(msg.header.stamp)
-            if (msg_time - self.last_msg_time) > Duration(seconds=self.time_out_duration):
-                self.last_msg_time = msg_time
-                #self.number_of_detected_objects = max(self.number_of_detected_objects, int(obj_key.split("_")[1]))
-                self.number_of_detected_objects = len(self.detected_objects)
+    def detected_objects_callback(self, msg: Detection3DArray):
+        current_time = self.get_clock().now()
+        if (current_time - self.last_msg_time) > self.time_out_duration:
+            self.get_logger().warn("Timeout detected – using latest TF data.")
+        if self.is_robot_in_motion:
+            self.get_logger().info("Robot is in motion.")
+            return
 
-                # Initialize dicts if first time seeing this object
-                if obj_key not in self.detected_objects:
-                    self.new_det_objects_pose_received = True
-                    self.det_objects_pose_available = False
-                    self.are_new_det_objects_transformed_to_base = False
-                    self.get_logger().info(f"Received new object in frame '{msg.header.frame_id}'")
-                    self.detected_objects[obj_key] = {
-                        "Name": None,
-                        "X": 0.0, "Y": 0.0, "Z": 0.0,
-                        "dX": 0.0, "dY": 0.0, "dZ": 0.0, "dW": 0.0,
-                        "samples_collected": 0
-                    }
-                    self.transformed_detected_objects_to_base[obj_key] = {
-                        "Name": None,
-                        "X": 0.0, "Y": 0.0, "Z": 0.0,
-                        "dX": 0.0, "dY": 0.0, "dZ": 0.0, "dW": 0.0,
-                        "Roll": 0.0, "Pitch": 0.0, "Yaw": 0.0, "Grasp": False
-                    }
+        # Gate by timeout as in original (msg.header.stamp.secs > last_msg_time + time_out_duration)
+        msg_time = Time.from_msg(msg.header.stamp)
+        #if (msg_time - self.last_msg_time) > Duration(seconds=self.time_out_duration):
+        if msg_time <= self.last_msg_time + self.time_out_duration:
+            return
 
-                # Accumulate samples
-                self.detected_objects[obj_key]["Name"] = obj_key
-                self.detected_objects[obj_key]["X"] += msg.pose.position.x
-                self.detected_objects[obj_key]["Y"] += msg.pose.position.y
-                self.detected_objects[obj_key]["Z"] += msg.pose.position.z
-                self.detected_objects[obj_key]["dX"] += msg.pose.orientation.x
-                self.detected_objects[obj_key]["dY"] += msg.pose.orientation.y
-                self.detected_objects[obj_key]["dZ"] += msg.pose.orientation.z
-                self.detected_objects[obj_key]["dW"] += msg.pose.orientation.w
-                self.detected_objects[obj_key]["samples_collected"] += 1
-                self.get_logger().debug(f"{obj_key} sample {self.detected_objects[obj_key]['samples_collected']}")
+        det_objects_msg = msg
+        self.number_of_detected_objects = len(det_objects_msg.detections)
 
+        if self.number_of_detected_objects == 0:
+            self.new_det_objects_pose_received = False
+            self.det_objects_pose_available = False
+            self.are_new_det_objects_transformed_to_base = False
+            self.get_logger().info(f"No Objects Detected in frame '{det_objects_msg.header.frame_id}'")
+            self.prev_seq_n_det_objs = 0
+            self.detected_objects = defaultdict(dict)
+            self.transformed_detected_objects_to_base = defaultdict(dict)
+            return
 
-                # Average once enough samples collected
-                if self.detected_objects[obj_key]["samples_collected"] >= self.N_SAMPLES:
+        if self.number_of_detected_objects != self.prev_seq_n_det_objs:
+            self.new_det_objects_pose_received = True
+            self.det_objects_pose_available = False
+            self.are_new_det_objects_transformed_to_base = False
+            self.get_logger().info(f"Received {self.number_of_detected_objects} Objects in frame '{det_objects_msg.header.frame_id}'")
+            self.prev_seq_n_det_objs = self.number_of_detected_objects
+
+            # Initialize accumulation structures
+            self.detected_objects = {
+                f"Object_{i}": {
+                    "Name": None,
+                    "X": 0.0, "Y": 0.0, "Z": 0.0,
+                    "dX": 0.0, "dY": 0.0, "dZ": 0.0, "dW": 0.0,
+                    "samples_collected": 0
+                }
+                for i in range(1, self.number_of_detected_objects + 1)
+            }
+
+            self.transformed_detected_objects_to_base = {
+                f"Object_{i}": {
+                    "Name": None,
+                    "X": 0.0, "Y": 0.0, "Z": 0.0,
+                    "dX": 0.0, "dY": 0.0, "dZ": 0.0, "dW": 0.0,
+                    "Roll": 0.0, "Pitch": 0.0, "Yaw": 0.0, "Grasp": False
+                }
+                for i in range(1, self.number_of_detected_objects + 1)
+            }
+            return
+
+        # Continue accumulating samples until N_SAMPLES
+        if self.new_det_objects_pose_received:
+            for i, det in enumerate(det_objects_msg.detections):
+                obj_key = f"Object_{i+1}"
+                # Map DOPE class id to name
+                #obj_name = self.class_ids_to_obj_names.get(det.results[0].id, f"Class_{det.results[0].id}")
+                obj_name = self.class_ids_to_obj_names.get(int(det.results[0].hypothesis.class_id), f"Class_{det.results[0].hypothesis.class_id}")
+                self.detected_objects[obj_key]["Name"] = obj_name
+
+                pose = det.results[0].pose.pose
+                self.detected_objects[obj_key]["X"] += pose.position.x
+                self.detected_objects[obj_key]["Y"] += pose.position.y
+                self.detected_objects[obj_key]["Z"] += pose.position.z
+
+                self.detected_objects[obj_key]["dX"] += pose.orientation.x
+                self.detected_objects[obj_key]["dY"] += pose.orientation.y
+                self.detected_objects[obj_key]["dZ"] += pose.orientation.z
+                self.detected_objects[obj_key]["dW"] += pose.orientation.w
+
+                self.detected_objects[obj_key]["samples_collected"] = \
+                    self.detected_objects[obj_key].get("samples_collected", 0) + 1
+
+            # Compute per-object averages when ready
+            ready_count = 0
+            for i in range(self.number_of_detected_objects):
+                obj_key = f"Object_{i+1}"
+                if self.detected_objects[obj_key]["samples_collected"] >= N_SAMPLES:
                     samples = self.detected_objects[obj_key]["samples_collected"]
                     for key in ["X", "Y", "Z", "dX", "dY", "dZ", "dW"]:
                         self.detected_objects[obj_key][key] /= samples
                     self.get_logger().info(f"{obj_key}: {self.detected_objects[obj_key]}")
-                    self.new_det_objects_pose_received = False
-                    self.det_objects_pose_available = True
+                    ready_count += 1
 
-        else:
-            self.get_logger().info("Robot is in motion.")
+            # When all averaged, mark available
+            if ready_count == self.number_of_detected_objects:
+                self.new_det_objects_pose_received = False
+                self.det_objects_pose_available = True
 
-
-    def main_callback(self):
+        # Once averaged, perform TF transform and publish/broadcast
         if self.det_objects_pose_available:
-            self.new_transformed = False
             try:
-                if not self.are_new_det_objects_transformed_to_base:
-                    # Check if transform is available (wait up to 0.5 seconds)
-                    if not self.tf_buffer.can_transform(
-                        self.TARGET_FRAME, self.CAMERA_FRAME, rclpy.time.Time(seconds=0, nanoseconds=0),
-                        timeout=Duration(seconds=10.0)):
-                        self.get_logger().warn(
-                            f"Transform not available yet between {self.TARGET_FRAME} and {self.CAMERA_FRAME}. Waiting..."
-                        )
-                        return
-
-                    # Get the latest transform
-                    trans = self.tf_buffer.lookup_transform(self.TARGET_FRAME, self.CAMERA_FRAME, rclpy.time.Time(seconds=0, nanoseconds=0))
-
-                    # Iterate over each detected object (crazyflie, multimeter, hard_candy)
-                    for obj_key, obj_data in self.detected_objects.items():
-                        if self.detected_objects[obj_key]["samples_collected"] >= self.N_SAMPLES:
-                            transform_msg = PoseStamped()
-                            transform_msg.header.frame_id = self.CAMERA_FRAME
-                            transform_msg.header.stamp = trans.header.stamp
-                            transform_msg.pose.position.x = obj_data["X"]
-                            transform_msg.pose.position.y = obj_data["Y"]
-                            transform_msg.pose.position.z = obj_data["Z"]
-                            transform_msg.pose.orientation.x = obj_data["dX"]
-                            transform_msg.pose.orientation.y = obj_data["dY"]
-                            transform_msg.pose.orientation.z = obj_data["dZ"]
-                            transform_msg.pose.orientation.w = obj_data["dW"]
+                # Use latest common time between frames (ROS2 tf2 semantics)
+                # We will transform PoseStamped directly using buffer.transform
+                for i in range(1, self.number_of_detected_objects + 1):
+                    obj_key = f"Object_{i}"
+                    # Build PoseStamped in camera frame
+                    ps = PoseStamped()
+                    ps.header.frame_id = CAMERA_FRAME
+                    ps.header.stamp = Time().to_msg()  # Use latest to avoid extrapolation
+                    ps.pose.position.x = self.detected_objects[obj_key]["X"]
+                    ps.pose.position.y = self.detected_objects[obj_key]["Y"]
+                    ps.pose.position.z = self.detected_objects[obj_key]["Z"]
+                    ps.pose.orientation.x = self.detected_objects[obj_key]["dX"]
+                    ps.pose.orientation.y = self.detected_objects[obj_key]["dY"]
+                    ps.pose.orientation.z = self.detected_objects[obj_key]["dZ"]
+                    ps.pose.orientation.w = self.detected_objects[obj_key]["dW"]
 
 
-                            # Transform the pose to target frame
-                            object_pose_base = tf2_geometry_msgs.do_transform_pose(transform_msg, trans)
+                    # Check if transform available at stamp; fallback to latest if not
+                    transform_time = Time.from_msg(ps.header.stamp)
+                    if not self.tf_buffer.can_transform(TARGET_FRAME, CAMERA_FRAME, transform_time, timeout=Duration(seconds=0.1)):
+                        self.get_logger().warn(f"Transform not ready at {transform_time}. Falling back to latest.")
+                        ps.header.stamp = Time().to_msg()  # Empty Time() means latest available
 
-                            # Store transformed values
-                            self.transformed_detected_objects_to_base[obj_key]["Name"] = obj_data["Name"]
-                            self.transformed_detected_objects_to_base[obj_key]["X"] = object_pose_base.pose.position.x
-                            self.transformed_detected_objects_to_base[obj_key]["Y"] = object_pose_base.pose.position.y
-                            self.transformed_detected_objects_to_base[obj_key]["Z"] = object_pose_base.pose.position.z
-                            self.transformed_detected_objects_to_base[obj_key]["dX"] = object_pose_base.pose.orientation.x
-                            self.transformed_detected_objects_to_base[obj_key]["dY"] = object_pose_base.pose.orientation.y
-                            self.transformed_detected_objects_to_base[obj_key]["dZ"] = object_pose_base.pose.orientation.z
-                            self.transformed_detected_objects_to_base[obj_key]["dW"] = object_pose_base.pose.orientation.w
+                    # Wait a short time for transform to be available
+                    # In ROS2, lookup_transform is typically used; here we transform pose directly
+                    object_pose_base = self.tf_buffer.transform(
+                        ps,
+                        TARGET_FRAME,
+                        timeout=rclpy.duration.Duration(seconds=0.5)
+                    )
 
-                            # Convert quaternion to roll/pitch/yaw
-                            roll_rad, pitch_rad, yaw_rad = euler_from_quaternion([
-                                self.transformed_detected_objects_to_base[obj_key]["dX"],
-                                self.transformed_detected_objects_to_base[obj_key]["dY"],
-                                self.transformed_detected_objects_to_base[obj_key]["dZ"],
-                                self.transformed_detected_objects_to_base[obj_key]["dW"]
-                            ])
-                            self.transformed_detected_objects_to_base[obj_key]["Roll"] = math.degrees(roll_rad)
-                            self.transformed_detected_objects_to_base[obj_key]["Pitch"] = math.degrees(pitch_rad)
-                            self.transformed_detected_objects_to_base[obj_key]["Yaw"] = math.degrees(yaw_rad)
-                            self.new_transformed = True  # Mark change
-                            # Grasp logic (unchanged)
-                            if self.transformed_detected_objects_to_base[obj_key]["Roll"] > 170 \
-                                or self.transformed_detected_objects_to_base[obj_key]["Roll"] < -170:
-                                self.transformed_detected_objects_to_base[obj_key]["Grasp"] = True
-                            elif 0 < self.transformed_detected_objects_to_base[obj_key]["Roll"] < 10:
-                                self.transformed_detected_objects_to_base[obj_key]["Roll"] = 180 - self.transformed_detected_objects_to_base[obj_key]["Roll"]
-                                self.transformed_detected_objects_to_base[obj_key]["Grasp"] = True
-                            elif -10 < self.transformed_detected_objects_to_base[obj_key]["Roll"] < 0:
-                                self.transformed_detected_objects_to_base[obj_key]["Roll"] = 180 + self.transformed_detected_objects_to_base[obj_key]["Roll"]
-                                self.transformed_detected_objects_to_base[obj_key]["Grasp"] = True
+                    # Fill transformed dict
+                    self.transformed_detected_objects_to_base[obj_key]["Name"] = self.detected_objects[obj_key]["Name"]
+                    self.transformed_detected_objects_to_base[obj_key]["X"] = object_pose_base.pose.position.x
+                    self.transformed_detected_objects_to_base[obj_key]["Y"] = object_pose_base.pose.position.y
+                    self.transformed_detected_objects_to_base[obj_key]["Z"] = object_pose_base.pose.position.z
 
-                            self.get_logger().info(f"{obj_key}: {self.transformed_detected_objects_to_base[obj_key]}")
+                    self.transformed_detected_objects_to_base[obj_key]["dX"] = object_pose_base.pose.orientation.x
+                    self.transformed_detected_objects_to_base[obj_key]["dY"] = object_pose_base.pose.orientation.y
+                    self.transformed_detected_objects_to_base[obj_key]["dZ"] = object_pose_base.pose.orientation.z
+                    self.transformed_detected_objects_to_base[obj_key]["dW"] = object_pose_base.pose.orientation.w
 
-                    self.are_new_det_objects_transformed_to_base = True
+                    roll_rad, pitch_rad, yaw_rad = euler_from_quaternion([
+                        self.transformed_detected_objects_to_base[obj_key]["dX"],
+                        self.transformed_detected_objects_to_base[obj_key]["dY"],
+                        self.transformed_detected_objects_to_base[obj_key]["dZ"],
+                        self.transformed_detected_objects_to_base[obj_key]["dW"]
+                    ])
 
-                if self.are_new_det_objects_transformed_to_base and self.new_transformed:
-                    for obj_key, obj_data in self.transformed_detected_objects_to_base.items():
-                        transform_stamped = TransformStamped()
-                        transform_stamped.header.stamp = self.get_clock().now().to_msg()
-                        transform_stamped.header.frame_id = self.TARGET_FRAME
-                        transform_stamped.child_frame_id = "/" + obj_key + "_" + obj_data["Name"]
+                    self.transformed_detected_objects_to_base[obj_key]["Roll"] = math.degrees(roll_rad)
+                    self.transformed_detected_objects_to_base[obj_key]["Pitch"] = math.degrees(pitch_rad)
+                    self.transformed_detected_objects_to_base[obj_key]["Yaw"] = math.degrees(yaw_rad)
 
-                        transform_stamped.transform.translation.x = obj_data["X"]
-                        transform_stamped.transform.translation.y = obj_data["Y"]
-                        transform_stamped.transform.translation.z = obj_data["Z"]
-                        transform_stamped.transform.rotation.x = obj_data["dX"]
-                        transform_stamped.transform.rotation.y = obj_data["dY"]
-                        transform_stamped.transform.rotation.z = obj_data["dZ"]
-                        transform_stamped.transform.rotation.w = obj_data["dW"]
+                    # Grasp logic (preserved)
+                    roll_deg = self.transformed_detected_objects_to_base[obj_key]["Roll"]
+                    grasp = False
+                    if roll_deg > 170 or roll_deg < -170:
+                        grasp = True
+                    elif 0 < roll_deg < 10:
+                        self.transformed_detected_objects_to_base[obj_key]["Roll"] = 180 - roll_deg
+                        grasp = True
+                    elif -10 < roll_deg < 0:
+                        self.transformed_detected_objects_to_base[obj_key]["Roll"] = 180 + roll_deg
+                        grasp = True
+                    self.transformed_detected_objects_to_base[obj_key]["Grasp"] = grasp
 
-                        self.tf_broadcaster.send_transform(transform_stamped)
+                    self.get_logger().info(f"{obj_key}: {self.transformed_detected_objects_to_base[obj_key]}")
 
-                    # Publish JSON string of all transformed objects (remapped to "Object_{i}" keys)
-                    transformed_json = {}
-                    for i, obj_key in enumerate(sorted(self.transformed_detected_objects_to_base.keys()), 1):
-                        transformed_json[f"Object_{i}"] = self.transformed_detected_objects_to_base[obj_key]
-                    self.pub.publish(String(data=json.dumps(transformed_json)))
-                    self.get_logger().info(f"Published transformed objects: {transformed_json}")
+                self.are_new_det_objects_transformed_to_base = True
 
-            except (tf2_ros.LookupException, tf2_ros.ConnectivityException, tf2_ros.ExtrapolationException) as e:
-                self.get_logger().warn(
-                    f"Failed to lookup or apply transform from {self.CAMERA_FRAME} to {self.TARGET_FRAME}: {str(e)}. Will retry in next cycle."
-                )
+                # Broadcast TFs and publish JSON
+                if self.are_new_det_objects_transformed_to_base:
+                    now = self.get_clock().now().to_msg()
+                    for i in range(1, self.number_of_detected_objects + 1):
+                        obj_key = f"Object_{i}"
+                        # Broadcast transform
+                        t = TransformStamped()
+                        t.header.stamp = now
+                        t.header.frame_id = TARGET_FRAME
+                        t.child_frame_id = f"Object_{i}_{self.transformed_detected_objects_to_base[obj_key]['Name']}"
+                        t.transform.translation.x = self.transformed_detected_objects_to_base[obj_key]["X"]
+                        t.transform.translation.y = self.transformed_detected_objects_to_base[obj_key]["Y"]
+                        t.transform.translation.z = self.transformed_detected_objects_to_base[obj_key]["Z"]
+                        t.transform.rotation.x = self.transformed_detected_objects_to_base[obj_key]["dX"]
+                        t.transform.rotation.y = self.transformed_detected_objects_to_base[obj_key]["dY"]
+                        t.transform.rotation.z = self.transformed_detected_objects_to_base[obj_key]["dZ"]
+                        t.transform.rotation.w = self.transformed_detected_objects_to_base[obj_key]["dW"]
+                        self.tf_broadcaster.sendTransform(t)
+
+                    # Publish the entire JSON once per cycle (same topic as original)
+                    self.pub.publish(String(data=json.dumps(self.transformed_detected_objects_to_base)))
 
 
-def main(args=None):
-    rclpy.init(args=args)
-    node = FoundationPosePublishDetObjectsToBaseRpy()
-    rclpy.spin(node)
+
+                # Update last_msg_time after successful processing
+                self.last_msg_time = current_time
+
+            except Exception as e:
+                self.get_logger().warn(f"Failed to transform pose: {str(e)}")
+                # Continue gracefully
+
+    # Optional timeout handler (left disabled to match original commented-out behavior)
+    # def check_timeout(self):
+    #     pass
+
+def main():
+    rclpy.init()
+    node = DetObjectsToBase()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    node.destroy_node()
     rclpy.shutdown()
 
 if __name__ == '__main__':

@@ -91,9 +91,8 @@ class FoundationPoseGraspXarmApi(Node):
         if self.last_msg_time is None:
             self.get_logger().warn("No objects detected yet by FoundationPose")
             return
-
         if not self.is_robot_in_motion:
-            time_since_last_msg = (self.get_clock().now() - self.last_msg_time).to_sec()
+            time_since_last_msg = (self.get_clock().now() - self.last_msg_time).nanoseconds / 1e9
             if time_since_last_msg > self.time_out_duration:
                 self.number_of_detected_objects = 0
                 self.transformed_detected_objects_to_base = defaultdict(dict)
@@ -121,9 +120,13 @@ class FoundationPoseGraspXarmApi(Node):
                     obj_out = f"Object_{counter + 1}"
                     self.grspbl_dtObjs[obj_out] = {
                         "Name": obj_in["Name"],
-                        "X": obj_in["X"] * 1000,  # m → mm
-                        "Y": obj_in["Y"] * 1000,
-                        "Z": obj_in["Z"] * 1000,
+                        # "X": obj_in["X"] * 1000,  # m → mm
+                        # "Y": obj_in["Y"] * 1000,
+                        # "Z": obj_in["Z"] * 1000,
+
+                        "X": obj_in["X"] ,  # m
+                        "Y": obj_in["Y"] ,
+                        "Z": obj_in["Z"] ,
                         "Roll": math.radians(obj_in["Roll"]),
                         "Pitch": math.radians(obj_in["Pitch"]),
                         "Yaw": math.radians(obj_in["Yaw"])
@@ -135,7 +138,7 @@ class FoundationPoseGraspXarmApi(Node):
                 self.ready_to_grasp = True
 
     def set_motion_ctrl_setup(self, id=8, data=1):
-        while not self.motion_ctrl_client.wait_for_service(timeout_sec=1.0):
+        while not self.motion_ctrl_client.wait_for_service(timeout_sec=10.0):
             self.get_logger().info('motion_ctrl service not available, waiting again...')
 
         req = SetInt16ById.Request()
@@ -151,7 +154,7 @@ class FoundationPoseGraspXarmApi(Node):
         time.sleep(1.0)
 
     def set_robot_mode(self, data=0):
-        while not self.set_mode_client.wait_for_service(timeout_sec=1.0):
+        while not self.set_mode_client.wait_for_service(timeout_sec=5.0):
             self.get_logger().info('set_mode service not available, waiting again...')
 
         req = SetInt16.Request()
@@ -166,7 +169,7 @@ class FoundationPoseGraspXarmApi(Node):
         time.sleep(1.0)
 
     def set_robot_state(self, data=0):
-        while not self.set_state_client.wait_for_service(timeout_sec=1.0):
+        while not self.set_state_client.wait_for_service(timeout_sec=5.0):
             self.get_logger().info('set_state service not available, waiting again...')
 
         req = SetInt16.Request()
@@ -182,7 +185,7 @@ class FoundationPoseGraspXarmApi(Node):
 
 
     def configure_gripper(self):
-        while not self.gripper_config_client.wait_for_service(timeout_sec=1.0):
+        while not self.gripper_config_client.wait_for_service(timeout_sec=5.0):
             self.get_logger().info('gripper_config service not available, waiting again...')
 
         req = SetFloat32.Request()
@@ -250,7 +253,7 @@ class FoundationPoseGraspXarmApi(Node):
         self.set_robot_mode()
         self.set_robot_state()
 
-        while not self.move_line_client.wait_for_service(timeout_sec=1.0):
+        while not self.move_line_client.wait_for_service(timeout_sec=10.0):
             self.get_logger().info('move_cartesian service not available, waiting again...')
 
         req = MoveCartesian.Request()
@@ -308,3 +311,4 @@ def main(args=None):
 
 if __name__ == "__main__":
     main()
+

@@ -17,7 +17,7 @@
 // Thus motion may fail during execution.
 
 static const std::string target_frame = "link_base";
-static const std::string source_frame = "object_1";
+static const std::string source_frame = "object_4";
 
 int main(int argc, char** argv)
 {
