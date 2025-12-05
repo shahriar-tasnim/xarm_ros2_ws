@@ -51,7 +51,7 @@ def launch_setup(context, *args, **kwargs):
             'robot_type': robot_type,
             'dof': dof,
             'hw_ns': hw_ns,
-            'add_gripper': 'true' if robot_type != 'lite' else 'false',
+            'add_gripper': 'true',
             'add_vacuum_gripper': 'true' if robot_type == 'lite' else 'false',
             'extra_robot_api_params_path': extra_robot_api_params_path
         }.items(),
@@ -74,8 +74,11 @@ def launch_setup(context, *args, **kwargs):
         executable='fp_publish_detObjects_to_base_rpy',
         name='detObjects_to_base_rpy',
         remappings=[
+            # COLOR IMAGE
             ('/camera/color/image_raw', '/camera/camera/color/image_raw'),
             ('/camera/color/camera_info', '/camera/camera/color/camera_info'),
+
+            # DEPTH (aligned to color)
             ('/camera/depth/image_rect_raw', '/camera/camera/aligned_depth_to_color/image_raw'),
             ('/camera/depth/camera_info', '/camera/camera/aligned_depth_to_color/camera_info'),
         ],

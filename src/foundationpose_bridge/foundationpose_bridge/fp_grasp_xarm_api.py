@@ -43,7 +43,7 @@ class FoundationPoseGraspXarmApi(Node):
         self.is_robot_in_motion = False
         self.num_objs_to_grasp = 0
         self.last_msg_time = None
-        self.time_out_duration = 5.0
+        self.time_out_duration = 10.0
 
         # Clients
         self.motion_ctrl_client = self.create_client(SetInt16ById, '/xarm/motion_enable')
@@ -67,7 +67,7 @@ class FoundationPoseGraspXarmApi(Node):
         self.open_gripper(850)
         time.sleep(1)
 
-        # Timer for check_timeout
+        ## Timer for check_timeout
         self.check_timer = self.create_timer(1.0, self.check_timeout)
 
         self.move_line(self.PARALLEL_POSITION)
@@ -84,8 +84,8 @@ class FoundationPoseGraspXarmApi(Node):
             10
         )
 
-        # Timer for main loop (10 Hz)
-        self.main_timer = self.create_timer(0.1, self.main_callback)
+        ##Timer for main loop (1 Hz)
+        self.main_timer = self.create_timer(1.0, self.main_callback)
 
     def check_timeout(self):
         if self.last_msg_time is None:
@@ -120,20 +120,23 @@ class FoundationPoseGraspXarmApi(Node):
                     obj_out = f"Object_{counter + 1}"
                     self.grspbl_dtObjs[obj_out] = {
                         "Name": obj_in["Name"],
-                        # "X": obj_in["X"] * 1000,  # m → mm
-                        # "Y": obj_in["Y"] * 1000,
-                        # "Z": obj_in["Z"] * 1000,
+                        "X": obj_in["X"] * 1000,  # m → mm
+                        "Y": obj_in["Y"] * 1000,
+                        "Z": obj_in["Z"] * 1000,
 
-                        "X": obj_in["X"] ,  # m
-                        "Y": obj_in["Y"] ,
-                        "Z": obj_in["Z"] ,
+                        # "X": obj_in["X"] ,  # m
+                        # "Y": obj_in["Y"] ,
+                        # "Z": obj_in["Z"] ,
                         "Roll": math.radians(obj_in["Roll"]),
                         "Pitch": math.radians(obj_in["Pitch"]),
                         "Yaw": math.radians(obj_in["Yaw"])
                     }
                     self.get_logger().info(f"{obj_out}: {self.grspbl_dtObjs[obj_out]}")
                     counter += 1
-            self.num_objs_to_grasp = counter
+                else:
+                    self.get_logger().info(f"Object_{i} ({obj_in['Name']}) not graspable: Roll={obj_in['Roll']}, Pitch={obj_in['Pitch']}, Yaw={obj_in['Yaw']}")
+
+                self.num_objs_to_grasp = counter
             if self.num_objs_to_grasp > 0:
                 self.ready_to_grasp = True
 
@@ -243,7 +246,7 @@ class FoundationPoseGraspXarmApi(Node):
     def open_gripper(self, pos=850):
         return self.move_gripper(pos)
 
-    def close_gripper(self, pos=0):
+    def close_gripper(self, pos=200):
         return self.move_gripper(pos)
 
 

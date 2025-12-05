@@ -42,7 +42,8 @@ class DetObjectsToBase(Node):
         self.new_det_objects_pose_received = False
         self.are_new_det_objects_transformed_to_base = False
         self.det_objects_pose_available = False
-        self.last_msg_time = 0
+        #self.last_msg_time = 0
+        self.last_msg_time = Time(nanoseconds=0) 
 
         self.class_ids_to_obj_names = {
             1: "crazyflie",
@@ -52,27 +53,20 @@ class DetObjectsToBase(Node):
 
         # In __init__
         self.is_robot_in_motion = False
-        #self.last_msg_time = Time(seconds=1743184407)
-        self.last_msg_time = self.get_clock().now()
-        #self.last_msg_time = self.get_clock().now()  # Better than Time(clock_type=ClockType.ROS_TIME) – uses node's clock directly
-        self.time_out_duration = Duration(seconds=30.0)
+        #self.last_msg_time = Time(nanoseconds=1764802380606764190)
+
+        self.last_msg_time = self.get_clock().now()  # Better than Time(clock_type=ClockType.ROS_TIME) – uses node's clock directly
+        self.time_out_duration = Duration(seconds=5.0)
 
         # TF2
-        self.tf_buffer = tf2_ros.Buffer()
+        #self.tf_buffer = tf2_ros.Buffer() 
+        self.tf_buffer = tf2_ros.Buffer(cache_time=Duration(seconds=10.0))
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         self.tf_broadcaster = tf2_ros.TransformBroadcaster(self)
 
         # Subs
         self.create_subscription(Detection3DArray, '/pose_estimation/detected_objects',self.detected_objects_callback, 10)
 
-        # for idx, name in enumerate(self.class_ids_to_obj_names.values(), start=1):
-        #     topic = f"/Current_OBJ_position_{idx}"
-        #     self.create_subscription(
-        #         PoseStamped,
-        #         topic,
-        #         partial(self.detected_objects_callback, obj_key=name),
-        #         10
-        #     )
 
         self.create_subscription(RobotMsg, '/xarm/xarm_states', self.dope_xArm_status_callback, 10)
 
@@ -96,7 +90,8 @@ class DetObjectsToBase(Node):
             self.prev_seq_n_det_objs = 0
             self.detected_objects = defaultdict(dict)
             self.transformed_detected_objects_to_base = defaultdict(dict)
-            self.last_msg_time = Time.from_msg(msg.header.stamp)
+            #self.last_msg_time = Time.from_msg(msg.header.stamp)
+            self.last_msg_time = self.get_clock().now()
         else:
             self.is_robot_in_motion = False
 
@@ -111,7 +106,7 @@ class DetObjectsToBase(Node):
         # Gate by timeout as in original (msg.header.stamp.secs > last_msg_time + time_out_duration)
         msg_time = Time.from_msg(msg.header.stamp)
         #if (msg_time - self.last_msg_time) > Duration(seconds=self.time_out_duration):
-        if msg_time <= self.last_msg_time + self.time_out_duration:
+        if msg_time <= self.last_msg_time:
             return
 
         det_objects_msg = msg
@@ -205,6 +200,7 @@ class DetObjectsToBase(Node):
                     ps = PoseStamped()
                     ps.header.frame_id = CAMERA_FRAME
                     ps.header.stamp = Time().to_msg()  # Use latest to avoid extrapolation
+                    #ps.header.stamp = self.get_clock().now().to_msg()
                     ps.pose.position.x = self.detected_objects[obj_key]["X"]
                     ps.pose.position.y = self.detected_objects[obj_key]["Y"]
                     ps.pose.position.z = self.detected_objects[obj_key]["Z"]
@@ -214,18 +210,25 @@ class DetObjectsToBase(Node):
                     ps.pose.orientation.w = self.detected_objects[obj_key]["dW"]
 
 
-                    # Check if transform available at stamp; fallback to latest if not
-                    transform_time = Time.from_msg(ps.header.stamp)
-                    if not self.tf_buffer.can_transform(TARGET_FRAME, CAMERA_FRAME, transform_time, timeout=Duration(seconds=0.1)):
-                        self.get_logger().warn(f"Transform not ready at {transform_time}. Falling back to latest.")
-                        ps.header.stamp = Time().to_msg()  # Empty Time() means latest available
+                    # # Check if transform available at stamp; fallback to latest if not
+                    # transform_time = Time.from_msg(ps.header.stamp)
+                    # #transform_time = self.get_clock().now()
+
+                    # if not self.tf_buffer.can_transform(TARGET_FRAME, CAMERA_FRAME, transform_time, timeout=Duration(seconds=0.0)):
+                    #     self.get_logger().warn(f"Transform not ready at {transform_time}. Falling back to latest.")
+                    #     ps.header.stamp = Time().to_msg()  # Empty Time() means latest available
+                    #     #ps.header.stamp = rclpy.time.Time().to_msg()
+                    #     #ps.header.stamp = self.get_clock().now().to_msg()   # use 0 → latest TF
+
+
 
                     # Wait a short time for transform to be available
                     # In ROS2, lookup_transform is typically used; here we transform pose directly
                     object_pose_base = self.tf_buffer.transform(
                         ps,
                         TARGET_FRAME,
-                        timeout=rclpy.duration.Duration(seconds=0.5)
+                        timeout=rclpy.duration.Duration(seconds=0.05)
+
                     )
 
                     # Fill transformed dict
@@ -251,18 +254,50 @@ class DetObjectsToBase(Node):
                     self.transformed_detected_objects_to_base[obj_key]["Yaw"] = math.degrees(yaw_rad)
 
                     # Grasp logic (preserved)
+                    # roll_deg = self.transformed_detected_objects_to_base[obj_key]["Roll"]
+                    # grasp = False
+                    # if roll_deg > 170 or roll_deg < -170:
+                    #     grasp = True
+                    # elif 0 < roll_deg < 10:
+                    #     self.transformed_detected_objects_to_base[obj_key]["Roll"] = 180 - roll_deg
+                    #     grasp = True
+                    # elif -10 < roll_deg < 0:
+                    #     self.transformed_detected_objects_to_base[obj_key]["Roll"] = 180 + roll_deg
+                    #     grasp = True
+                    # self.transformed_detected_objects_to_base[obj_key]["Grasp"] = grasp
+                    # Expanded grasp logic
                     roll_deg = self.transformed_detected_objects_to_base[obj_key]["Roll"]
+                    pitch_deg = self.transformed_detected_objects_to_base[obj_key]["Pitch"]
+                    yaw_deg   = self.transformed_detected_objects_to_base[obj_key]["Yaw"]
+
                     grasp = False
+
+                    # Condition 1: Flat orientations (roll near ±180°)
                     if roll_deg > 170 or roll_deg < -170:
                         grasp = True
-                    elif 0 < roll_deg < 10:
+
+                    # Condition 2: Flat orientations (roll near 0°, adjusted to near 180°)
+                    elif 0 <= roll_deg <= 10:
                         self.transformed_detected_objects_to_base[obj_key]["Roll"] = 180 - roll_deg
                         grasp = True
-                    elif -10 < roll_deg < 0:
+
+                    # Condition 3: Flat orientations (roll near 0°, adjusted to near 180°)
+                    elif -10 <= roll_deg <= 0:
                         self.transformed_detected_objects_to_base[obj_key]["Roll"] = 180 + roll_deg
                         grasp = True
+
+                    # Condition 4 with:
+                    if abs(pitch_deg) >= 80:
+                        grasp = True
+                        self.get_logger().info(f"{obj_key}: Grasp condition met (Roll={roll_deg}, Pitch={pitch_deg})")
+
+
                     self.transformed_detected_objects_to_base[obj_key]["Grasp"] = grasp
 
+                    # (Optional) add pitch/yaw constraints if needed
+                    # e.g., only grasp if pitch is near ±90 too:
+                    # if grasp and abs(pitch_deg) > 80:
+                    #     grasp = True
                     self.get_logger().info(f"{obj_key}: {self.transformed_detected_objects_to_base[obj_key]}")
 
                 self.are_new_det_objects_transformed_to_base = True
@@ -295,7 +330,7 @@ class DetObjectsToBase(Node):
                 self.last_msg_time = current_time
 
             except Exception as e:
-                self.get_logger().warn(f"Failed to transform pose: {str(e)}")
+                self.get_logger().warn(f"TF transform failed: {str(e)}")
                 # Continue gracefully
 
     # Optional timeout handler (left disabled to match original commented-out behavior)

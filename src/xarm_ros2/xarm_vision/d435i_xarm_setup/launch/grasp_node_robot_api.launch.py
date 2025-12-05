@@ -14,7 +14,7 @@ from launch_ros.actions import Node
 
 def launch_setup(context, *args, **kwargs):
     robot_type = LaunchConfiguration('robot_type')
-    dof = LaunchConfiguration('dof', default=6)
+    dof = LaunchConfiguration('dof', default=5)
     hw_ns = LaunchConfiguration('hw_ns', default='')
 
     robot_type = robot_type.perform(context)
