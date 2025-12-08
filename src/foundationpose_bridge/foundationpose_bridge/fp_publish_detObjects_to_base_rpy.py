@@ -68,7 +68,7 @@ class DetObjectsToBase(Node):
         self.create_subscription(Detection3DArray, '/pose_estimation/detected_objects',self.detected_objects_callback, 10)
 
 
-        self.create_subscription(RobotMsg, '/xarm/xarm_states', self.dope_xArm_status_callback, 10)
+        self.create_subscription(RobotMsg, '/xarm/robot_states', self.fp_xArm_status_callback, 10)
 
         # Pub
         self.pub = self.create_publisher(String, '/transformed_detected_objects', 10)
@@ -78,10 +78,17 @@ class DetObjectsToBase(Node):
 
         self.get_logger().info("detObjects_to_base_rpy node initialized")
 
-    def dope_xArm_status_callback(self, msg: RobotMsg):
+    def fp_xArm_status_callback(self, msg: RobotMsg):
         # Replicates original semantics:
         # if msg.state != 2 => robot in motion; else idle
-        if msg.state != 2:
+
+            # Correct xArm behaviour:
+            # 3 = robot actually moving
+            # 0 = idle/ready
+            # 1 = teaching
+            # 2 = error / stop
+            # 4 = planning
+        if msg.state == 3:
             self.is_robot_in_motion = True
             self.number_of_detected_objects = 0
             self.new_det_objects_pose_received = False
@@ -265,6 +272,7 @@ class DetObjectsToBase(Node):
                     #     self.transformed_detected_objects_to_base[obj_key]["Roll"] = 180 + roll_deg
                     #     grasp = True
                     # self.transformed_detected_objects_to_base[obj_key]["Grasp"] = grasp
+
                     # Expanded grasp logic
                     roll_deg = self.transformed_detected_objects_to_base[obj_key]["Roll"]
                     pitch_deg = self.transformed_detected_objects_to_base[obj_key]["Pitch"]
@@ -286,19 +294,21 @@ class DetObjectsToBase(Node):
                         self.transformed_detected_objects_to_base[obj_key]["Roll"] = 180 + roll_deg
                         grasp = True
 
-                    # Condition 4 with:
-                    if abs(pitch_deg) >= 80:
+                    # Condition 4: High pitch angles (object is vertical/upright)
+                    # Adjust Roll to 180° for proper gripper approach
+                    elif abs(pitch_deg) >= 80:
+                        self.transformed_detected_objects_to_base[obj_key]["Roll"] = 180.0
                         grasp = True
-                        self.get_logger().info(f"{obj_key}: Grasp condition met (Roll={roll_deg}, Pitch={pitch_deg})")
-
+                        self.get_logger().info(f"{obj_key}: Grasp condition met - vertical object (Roll adjusted to 180°, Pitch={pitch_deg:.1f}°)")
 
                     self.transformed_detected_objects_to_base[obj_key]["Grasp"] = grasp
 
+                    if grasp:
+                        self.get_logger().info(f"{obj_key}: GRASPABLE - Roll={self.transformed_detected_objects_to_base[obj_key]['Roll']:.1f}°, Pitch={pitch_deg:.1f}°, Yaw={yaw_deg:.1f}°")
                     # (Optional) add pitch/yaw constraints if needed
                     # e.g., only grasp if pitch is near ±90 too:
                     # if grasp and abs(pitch_deg) > 80:
                     #     grasp = True
-                    self.get_logger().info(f"{obj_key}: {self.transformed_detected_objects_to_base[obj_key]}")
 
                 self.are_new_det_objects_transformed_to_base = True
 

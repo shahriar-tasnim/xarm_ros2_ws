@@ -23,9 +23,9 @@ class FoundationPoseGraspXarmApi(Node):
         self.get_logger().info("Initializing XArm Grasp Planner...")
 
         # Constants
-        self.OBJConfigs = {"crazyflie": {"x_offset":45.0,"y_offset":0.0,"Z":45.0,"GRASP":300},\
-                           "multimeter": {"x_offset":0.0,"y_offset":10.0,"Z":45.0,"GRASP":610},\
-                           "hard_candy": {"x_offset":0.0,"y_offset":0.0,"Z":15.0,"GRASP":550.0},\
+        self.OBJConfigs = {"crazyflie": {"x_offset":0.0,"y_offset":0.0,"Z":0.0,"GRASP":300},\
+                           "multimeter": {"x_offset":0.0,"y_offset":0.0,"Z":0.0,"GRASP":610},\
+                           "hard_candy": {"x_offset":0.0,"y_offset":0.0,"Z":0.0,"GRASP":550.0},\
                            }
 
         self.INSPECTION_POSITION = [8.0, 0.0, 331.0, math.radians(180), math.radians(-30.9), 0]
@@ -67,8 +67,8 @@ class FoundationPoseGraspXarmApi(Node):
         self.open_gripper(850)
         time.sleep(1)
 
-        # Timer for check_timeout
-        #self.check_timer = self.create_timer(1.0, self.check_timeout)
+        ## Timer for check_timeout
+        self.check_timer = self.create_timer(1.0, self.check_timeout)
 
         self.move_line(self.PARALLEL_POSITION)
         time.sleep(1)
@@ -84,8 +84,8 @@ class FoundationPoseGraspXarmApi(Node):
             10
         )
 
-        # Timer for main loop (10 Hz)
-        #self.main_timer = self.create_timer(0.1, self.main_callback)
+        ##Timer for main loop (1 Hz)
+        self.main_timer = self.create_timer(1.0, self.main_callback)
 
     def check_timeout(self):
         if self.last_msg_time is None:
@@ -120,20 +120,23 @@ class FoundationPoseGraspXarmApi(Node):
                     obj_out = f"Object_{counter + 1}"
                     self.grspbl_dtObjs[obj_out] = {
                         "Name": obj_in["Name"],
-                        # "X": obj_in["X"] * 1000,  # m → mm
-                        # "Y": obj_in["Y"] * 1000,
-                        # "Z": obj_in["Z"] * 1000,
+                        "X": obj_in["X"] * 1000.0,  # m → mm
+                        "Y": obj_in["Y"] * 1000.0,
+                        "Z": obj_in["Z"] * 1000.0,
 
-                        "X": obj_in["X"] ,  # m
-                        "Y": obj_in["Y"] ,
-                        "Z": obj_in["Z"] ,
+                        # "X": obj_in["X"] ,  # m
+                        # "Y": obj_in["Y"] ,
+                        # "Z": obj_in["Z"] ,
                         "Roll": math.radians(obj_in["Roll"]),
                         "Pitch": math.radians(obj_in["Pitch"]),
                         "Yaw": math.radians(obj_in["Yaw"])
                     }
                     self.get_logger().info(f"{obj_out}: {self.grspbl_dtObjs[obj_out]}")
                     counter += 1
-            self.num_objs_to_grasp = counter
+                else:
+                    self.get_logger().info(f"Object_{i} ({obj_in['Name']}) not graspable: Roll={obj_in['Roll']}, Pitch={obj_in['Pitch']}, Yaw={obj_in['Yaw']}")
+
+                self.num_objs_to_grasp = counter
             if self.num_objs_to_grasp > 0:
                 self.ready_to_grasp = True
 
@@ -283,12 +286,18 @@ class FoundationPoseGraspXarmApi(Node):
                 self.move_line(self.PARALLEL_POSITION)
                 self.move_line([self.grspbl_dtObjs[f"Object_{i+1}"]["X"] + self.OBJConfigs[self.grspbl_dtObjs[f"Object_{i+1}"]["Name"]]["x_offset"],
                                 self.grspbl_dtObjs[f"Object_{i+1}"]["Y"] + self.OBJConfigs[self.grspbl_dtObjs[f"Object_{i+1}"]["Name"]]["y_offset"],
-                                self.OBJConfigs[self.grspbl_dtObjs[f"Object_{i+1}"]["Name"]]["Z"] + 60,
+                                #self.OBJConfigs[self.grspbl_dtObjs[f"Object_{i+1}"]["Name"]]["Z"] + 60,
+                                self.grspbl_dtObjs[f"Object_{i+1}"]["Name"]["Z"] + 60,
+
+
                                 self.grspbl_dtObjs[f"Object_{i+1}"]["Roll"], self.grspbl_dtObjs[f"Object_{i+1}"]["Pitch"], self.grspbl_dtObjs[f"Object_{i+1}"]["Yaw"]])
 
                 self.move_line([self.grspbl_dtObjs[f"Object_{i+1}"]["X"] + self.OBJConfigs[self.grspbl_dtObjs[f"Object_{i+1}"]["Name"]]["x_offset"],
                                 self.grspbl_dtObjs[f"Object_{i+1}"]["Y"] + self.OBJConfigs[self.grspbl_dtObjs[f"Object_{i+1}"]["Name"]]["y_offset"],
-                                self.OBJConfigs[self.grspbl_dtObjs[f"Object_{i+1}"]["Name"]]["Z"],
+                                #self.OBJConfigs[self.grspbl_dtObjs[f"Object_{i+1}"]["Name"]]["Z"],
+                                self.grspbl_dtObjs[f"Object_{i+1}"]["Name"]["Z"],
+
+
                                 self.grspbl_dtObjs[f"Object_{i+1}"]["Roll"], self.grspbl_dtObjs[f"Object_{i+1}"]["Pitch"], self.grspbl_dtObjs[f"Object_{i+1}"]["Yaw"]], velo=20, acc=150)
 
                 self.close_gripper(self.OBJConfigs[self.grspbl_dtObjs[f"Object_{i+1}"]["Name"]]["GRASP"])
