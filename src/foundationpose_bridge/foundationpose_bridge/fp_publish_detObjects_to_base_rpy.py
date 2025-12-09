@@ -2,9 +2,10 @@
 """
 FIXED VERSION v2 - fp_publish_detObjects_to_base_rpy.py
 Key fixes:
-1. Fixed clock type mismatch - use node's clock consistently
-2. Fixed last_msg_time logic that was blocking all detections
-3. Fixed state machine to properly reset after publishing
+1. Fixed clock type mismatch: Use None initially, set from node's clock on first callback
+2. Use float seconds for time comparison instead of Duration object
+3. Continue processing after init (don't skip first sample)
+4. Proper synchronization with grasp node via is_robot_in_motion
 """
 
 import rclpy
@@ -27,7 +28,7 @@ from std_msgs.msg import String
 # Constants
 TARGET_FRAME = 'link_base'
 CAMERA_FRAME = 'camera_color_optical_frame'
-N_SAMPLES = 10
+N_SAMPLES = 20
 
 
 class DetObjectsToBase(Node):
@@ -48,13 +49,11 @@ class DetObjectsToBase(Node):
         # Robot motion tracking
         self.is_robot_in_motion = False
         
-        # FIXED: Use None initially, set from node's clock on first callback
-        # This avoids clock type mismatch
+        # FIX: Initialize to None instead of Time(nanoseconds=0)
+        # This avoids the clock type mismatch error when comparing times
+        # Will be set to node's clock time on first robot status callback
         self.last_robot_motion_time = None
-        self.time_out_duration = 5.0  # seconds (use float for comparison)
-        
-        # Flag to track if we've received first robot state
-        self.first_robot_state_received = False
+        self.time_out_duration_sec = 5.0  # Use float seconds for comparison
 
         self.class_ids_to_obj_names = {
             1: "crazyflie",
@@ -102,21 +101,19 @@ class DetObjectsToBase(Node):
         - 3 = moving
         - 4 = planning
         """
-        # Initialize last_robot_motion_time on first callback using node's clock
-        if not self.first_robot_state_received:
-            self.last_robot_motion_time = self.get_clock().now()
-            self.first_robot_state_received = True
-            self.get_logger().info("First robot state received - initialized timing")
-        
         if msg.state == 3:  # Robot is moving
             if not self.is_robot_in_motion:
+                # Just started moving - reset everything
                 self.get_logger().info("Robot started moving - resetting detection state")
                 self.is_robot_in_motion = True
                 self._reset_detection_state()
+                # FIX: Use node's clock to ensure same clock type
                 self.last_robot_motion_time = self.get_clock().now()
         else:
             if self.is_robot_in_motion:
+                # Just stopped moving
                 self.get_logger().info("Robot stopped moving - will accept detections after timeout")
+                # FIX: Update time when robot stops too
                 self.last_robot_motion_time = self.get_clock().now()
             self.is_robot_in_motion = False
 
@@ -139,18 +136,16 @@ class DetObjectsToBase(Node):
         if self.is_robot_in_motion:
             return
 
-        # Wait for first robot state before processing
-        if self.last_robot_motion_time is None:
-            return
-
-        # FIXED: Calculate time difference properly using same clock type
-        current_time = self.get_clock().now()
-        time_since_motion_ns = (current_time - self.last_robot_motion_time).nanoseconds
-        time_since_motion_sec = time_since_motion_ns / 1e9
-        
-        if time_since_motion_sec < self.time_out_duration:
-            # Still within timeout period after robot motion
-            return
+        # FIX: Handle time comparison properly
+        # If last_robot_motion_time is None, this is first run - allow processing
+        if self.last_robot_motion_time is not None:
+            current_time = self.get_clock().now()
+            # FIX: Convert to float seconds to avoid Duration comparison issues
+            time_since_motion_sec = (current_time - self.last_robot_motion_time).nanoseconds / 1e9
+            
+            if time_since_motion_sec < self.time_out_duration_sec:
+                # Still within timeout period after robot motion
+                return
 
         det_objects_msg = msg
         num_detected = len(det_objects_msg.detections)
@@ -193,7 +188,8 @@ class DetObjectsToBase(Node):
                 }
                 for i in range(1, num_detected + 1)
             }
-            # Continue to collect first sample (don't return)
+            # FIX: Don't return here - continue to collect first sample
+            # (The original code had a return here that was skipping the first sample)
 
         # Accumulate samples
         if self.new_det_objects_pose_received and not self.det_objects_pose_available:
