@@ -30,14 +30,14 @@ class FoundationPoseGraspXarmApi(Node):
             "crazyflie": {
                 "x_offset": 0.0,
                 "y_offset": 0.0,
-                "Z": 100.0,          # Higher approach - crazyflie detected very low
+                "Z": 40.0,          # Higher approach - crazyflie detected very low
                 "GRASP": 300
             },
             "multimeter": {
                 "x_offset": 0.0,
                 "y_offset": 0.0,
-                "Z": 100.0,          # Higher approach for safety
-                "GRASP": 610
+                "Z": 40.0,          # Higher approach for safety
+                "GRASP": 300
             },
             "hard_candy": {
                 "x_offset": 0.0,
