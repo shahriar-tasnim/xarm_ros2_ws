@@ -58,7 +58,7 @@ class DetObjectsToBase(Node):
         self.class_ids_to_obj_names = {
             1: "cylinder" ,
             2: "rectangle" ,
-            3: "square" ,
+            3: "cube" ,
             }
 
         # TF2
