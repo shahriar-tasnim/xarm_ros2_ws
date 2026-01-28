@@ -1,708 +1,839 @@
 #!/usr/bin/env python3
 """
-CONTINUOUS LOOP VERSION - fp_grasp_xarm_api_continuous.py
+GRASP NODE - IMPROVED RELIABILITY VERSION WITH C31 COLLISION RETRY
 
-Changes from original:
-1. After grasp sequence completes, automatically resets and signals for new detection
-2. Publishes '/grasp_cycle/status' topic to coordinate with FoundationPose node
-3. Implements state machine: IDLE -> GRASPING -> RESETTING -> WAITING_FOR_DETECTION -> IDLE
-4. Continuous operation - never stops, keeps processing new objects
+Key Improvements:
+1. Fixed yaw handling (no double conversion)
+2. Retry mechanism for failed grasps
+3. Better state validation
+4. Improved error recovery with incremental retract
+5. Collision detection management
+6. Cleaner thread handling
+7. C31 COLLISION RETRY: Rotates yaw and adjusts position for continuous retry
 """
 
 import rclpy
 from rclpy.node import Node
-from rclpy.callback_groups import ReentrantCallbackGroup, MutuallyExclusiveCallbackGroup
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 import math
-from xarm_msgs.srv import GetFloat32List, GripperMove, MoveCartesian, SetInt16, SetFloat32, SetInt16ById, Call
+from xarm_msgs.srv import GripperMove, MoveCartesian, SetInt16, SetFloat32, SetInt16ById, Call
 from std_msgs.msg import String, Bool
-from control_msgs.action import GripperCommand
-from rclpy.action import ActionClient
 import json
 from collections import defaultdict
 import time
 import threading
+from typing import Dict, List, Optional, Tuple
 from enum import Enum
+import traceback
 
 
 class GraspState(Enum):
-    """State machine states for continuous operation"""
-    IDLE = "IDLE"                           # Waiting, ready to receive objects
-    GRASPING = "GRASPING"                   # Currently executing grasp sequence
-    RESETTING = "RESETTING"                 # Returning to inspection position
-    WAITING_FOR_DETECTION = "WAITING"       # Signaled for new detection, waiting
+    IDLE = "idle"
+    APPROACHING = "approaching"
+    GRASPING = "grasping"
+    LIFTING = "lifting"
+    PLACING = "placing"
+    RETURNING = "returning"
+    ERROR = "error"
 
 
-class FoundationPoseGraspXarmApiContinuous(Node):
+class FoundationPoseGraspXarmApi(Node):
     def __init__(self):
-        super().__init__('foundationpose_grasp_xarm_api_continuous')
+        super().__init__('foundationpose_grasp_xarm_api')
 
-        self.get_logger().info("Initializing XArm5 Grasp Planner (CONTINUOUS MODE)...")
+        self.get_logger().info("Initializing 2-BIN Grasp Node (Improved + C31 Retry)...")
 
-        # Create callback groups for concurrent execution
+        # Callback groups
         self.service_cb_group = MutuallyExclusiveCallbackGroup()
         self.timer_cb_group = MutuallyExclusiveCallbackGroup()
         self.subscription_cb_group = MutuallyExclusiveCallbackGroup()
 
-        # Object configurations - adjusted for xArm5
-        self.OBJConfigs = {
+        # ============ PER-OBJECT GRASP CONFIGS ============
+        self.GRASP_CONFIGS = {
+            "rectangle": {
+                "x_offset": 0.0,
+                "y_offset": 10.0,
+                "z_grasp": 25.0,
+                "z_approach_offset": 100.0,  # Height above grasp point
+                "gripper_pos": 450.0,
+                "yaw_override": 0.0,  # Degrees (NOT radians)
+            },
             "cylinder": {
                 "x_offset": 0.0,
                 "y_offset": 10.0,
-                "Z": 50.0,
-                "GRASP": 500.0
-            },
-            "rectangle": {
-                "x_offset": 0.0,
-                "y_offset": 0.0,
-                "Z": 20.0,
-                "GRASP": 500.0
+                "z_grasp": 50.0,
+                "z_approach_offset": 100.0,
+                "gripper_pos": 500.0,
+                "yaw_override": 90.0,  # Degrees
             },
             "cube": {
-                "x_offset": 0.0,
+                "x_offset": 5.0,
                 "y_offset": 0.0,
-                "Z": 35.0,
-                "GRASP": 500.0
+                "z_grasp": 35.0,
+                "z_approach_offset": 100.0,
+                "gripper_pos": 549.0,
+                "yaw_override": 90.0,  # Degrees
             },
         }
+        
+        self.DEFAULT_GRASP_CONFIG = {
+            "x_offset": 0.0,
+            "y_offset": 0.0,
+            "z_grasp": 25.0,
+            "z_approach_offset": 100.0,
+            "gripper_pos": 550.0,
+            "yaw_override": 0.0,  # Degrees
+        }
 
-        # Predefined positions for xArm5
-        self.INSPECTION_POSITION = [
-            200.0, 0.0, 400.0,
-            math.radians(180), 0.0, 0.0
-        ]
-        
-        self.PARALLEL_POSITION = [
-            450.0, 0.0, 400.0,
-            math.radians(180), 0.0, 0.0
-        ]
-        
-        self.DROP_BOX_POSITION_STATE_1 = [
-            100.0, -300.0, 400.0,
-            math.radians(180), 0.0, math.radians(-90)
-        ]
-        
-        self.DROP_BOX_POSITION_STATE_2 = [
-            100.0, -300.0, 200.0,
-            math.radians(180), 0.0, math.radians(-90)
-        ]
+        # # ============ ROBOT POSITIONS ============
+        # self.INSPECTION_POSITION = [200.0, 0.0, 400.0, math.radians(180), 0.0, 0.0]
+        # self.PARALLEL_POSITION = [450.0, 0.0, 400.0, math.radians(180), 0.0, 0.0]
 
-        # Variables
-        self.number_of_detected_objects = 0
-        self.transformed_detected_objects_to_base = defaultdict(dict)
-        self.grspbl_dtObjs = defaultdict(dict)
+        # ============ ROBOT POSITIONS ============
+        self.INSPECTION_POSITION = [213.0, 9.5, 320.5, math.radians(-180), math.radians(-5.4), math.radians(2.3)]
+        self.PARALLEL_POSITION = [431.0, 19.0, 329.0, math.radians(-180), math.radians(-4.6), math.radians(2.3)]
+        
+        # GOOD bin (right side, Y negative)
+        self.BIN_GOOD_HIGH = [100.0, -300.0, 400.0, math.radians(180), 0.0, math.radians(-90)]
+        self.BIN_GOOD_LOW = [100.0, -300.0, 200.0, math.radians(180), 0.0, math.radians(-90)]
+        
+        # DEFECT bin (left side, Y positive area but positioned for robot reach)
+        self.BIN_DEFECT_HIGH = [335.0, -320.0, 310.0, math.radians(-180), 0.0, math.radians(-90)]
+        self.BIN_DEFECT_LOW = [360.0, -355.0, 185.0, math.radians(-180), 0.0, math.radians(-90)]
+
+        # ============ LIMITS & SAFETY ============
+        self.WORKSPACE_LIMITS = {
+            'x_min': 100.0, 'x_max': 650.0,
+            'y_min': -400.0, 'y_max': 400.0,
+            'z_min': 10.0, 'z_max': 500.0,
+            'radius_min': 100.0, 'radius_max': 650.0,
+        }
+        
+        self.MAX_RETRIES = 2
+        self.GRIPPER_OPEN = 850.0
+        self.GRIPPER_TIMEOUT = 5.0
+        self.MOVE_TIMEOUT = 60.0
+
+        # ============ C31 COLLISION RETRY CONFIG ============
+        self.C31_MAX_RETRIES = 3           # Max retries for C31 collision errors
+        self.C31_YAW_INCREMENT = 90.0      # Degrees to rotate yaw per retry (30° gives good coverage)
+        self.C31_POS_OFFSET_X = 0.0        # mm to offset X per retry (disabled)
+        self.C31_POS_OFFSET_Y = 0.0        # mm to offset Y per retry (disabled)
+        self.C31_Z_LIFT = 3.0              # mm to lift Z per retry
+
+        # State
+        self.grspbl_dtObjs: Dict[str, dict] = {}
         self.ready_to_grasp = False
         self.is_robot_in_motion = False
         self.num_objs_to_grasp = 0
         self.last_msg_time = None
-        self.time_out_duration = 20000.0
-        
-        # State machine for continuous operation
+        self.time_out_duration = 5.0
         self.current_state = GraspState.IDLE
+        self.current_object_idx = 0
+        
+        # Stats
+        self.stats = {'good': 0, 'defect': 0, 'total': 0, 'failed': 0}
         self.cycle_count = 0
         
-        # Thread lock for grasp sequence
-        self.grasp_lock = threading.Lock()
-        self.grasp_thread = None
-
-        # =============================================
-        # NEW: Publisher for cycle status coordination
-        # =============================================
-        self.cycle_status_pub = self.create_publisher(
-            String, '/grasp_cycle/status', 10
-        )
-        self.reset_detection_pub = self.create_publisher(
-            Bool, '/grasp_cycle/reset_detection', 10
-        )
-
-        # Clients - assign to service callback group
-        self.motion_ctrl_client = self.create_client(
-            SetInt16ById, '/xarm/motion_enable',
-            callback_group=self.service_cb_group
-        )
-        self.set_mode_client = self.create_client(
-            SetInt16, '/xarm/set_mode',
-            callback_group=self.service_cb_group
-        )
-        self.set_state_client = self.create_client(
-            SetInt16, '/xarm/set_state',
-            callback_group=self.service_cb_group
-        )
-        self.move_line_client = self.create_client(
-            MoveCartesian, '/xarm/set_position',
-            callback_group=self.service_cb_group
-        )
-        self.gripper_config_client = self.create_client(
-            SetFloat32, '/xarm/set_gripper_speed',
-            callback_group=self.service_cb_group
-        )
-        self.gripper_action_client = ActionClient(
-            self, GripperCommand, '/xarm_gripper/gripper_action'
-        )
-        self.get_servo_angle_client = self.create_client(
-            GetFloat32List, '/xarm/get_servo_angle',
-            callback_group=self.service_cb_group
-        )
-        self.clear_error_client = self.create_client(
-            Call, '/xarm/clean_error',
-            callback_group=self.service_cb_group
-        )
-        self.set_collision_sensitivity_client = self.create_client(
-            SetInt16, '/xarm/set_collision_sensitivity',
-            callback_group=self.service_cb_group
-        )
-        self.gripper_enable_client = self.create_client(
-            SetInt16, '/xarm/set_gripper_enable',
-            callback_group=self.service_cb_group
-        )
-        self.gripper_mode_client = self.create_client(
-            SetInt16, '/xarm/set_gripper_mode',
-            callback_group=self.service_cb_group
-        )
-        self.gripper_position_client = self.create_client(
-            GripperMove, '/xarm/set_gripper_position',
-            callback_group=self.service_cb_group
-        )
-        self.gripper_speed_client = self.create_client(
-            SetFloat32, '/xarm/set_gripper_speed',
-            callback_group=self.service_cb_group
-        )
-
-        # Wait for all services to be available
-        self._wait_for_services()
+        # Flag for max retry reset - skip remaining objects
+        self.max_retry_reset_triggered = False
         
-        # Initialize robot
-        self.get_logger().info("Setting up robot...")
+        # Thread control
+        self.grasp_thread: Optional[threading.Thread] = None
+        self.stop_requested = False
+
+        # ============ SERVICE CLIENTS ============
+        self.motion_ctrl_client = self.create_client(SetInt16ById, '/xarm/motion_enable', callback_group=self.service_cb_group)
+        self.set_mode_client = self.create_client(SetInt16, '/xarm/set_mode', callback_group=self.service_cb_group)
+        self.set_state_client = self.create_client(SetInt16, '/xarm/set_state', callback_group=self.service_cb_group)
+        self.move_line_client = self.create_client(MoveCartesian, '/xarm/set_position', callback_group=self.service_cb_group)
+        self.clear_error_client = self.create_client(Call, '/xarm/clean_error', callback_group=self.service_cb_group)
+        self.set_collision_sensitivity_client = self.create_client(SetInt16, '/xarm/set_collision_sensitivity', callback_group=self.service_cb_group)
+        self.gripper_enable_client = self.create_client(SetInt16, '/xarm/set_gripper_enable', callback_group=self.service_cb_group)
+        self.gripper_mode_client = self.create_client(SetInt16, '/xarm/set_gripper_mode', callback_group=self.service_cb_group)
+        self.gripper_position_client = self.create_client(GripperMove, '/xarm/set_gripper_position', callback_group=self.service_cb_group)
+        self.gripper_speed_client = self.create_client(SetFloat32, '/xarm/set_gripper_speed', callback_group=self.service_cb_group)
+
+        # Publisher
+        self.robot_ready_pub = self.create_publisher(Bool, '/robot/ready_for_detection', 10)
+
+        # Wait and init
+        self._wait_for_services()
         self._init_robot_sync()
 
-        # Timers - use separate callback group
-        self.check_timer = self.create_timer(
-            1.0, self.check_timeout,
-            callback_group=self.timer_cb_group
-        )
-
-        # Subscriber - use separate callback group
-        self.detected_objects_sub = self.create_subscription(
-            String,
-            '/transformed_detected_objects',
-            self.transformed_detObjects_callback,
-            10,
-            callback_group=self.subscription_cb_group
-        )
-
-        # Main loop timer - checks if ready to grasp
-        self.main_timer = self.create_timer(
-            0.5, self.main_callback,
-            callback_group=self.timer_cb_group
-        )
+        # Subscribers
+        self.create_subscription(String, '/transformed_detected_objects', self.transformed_callback, 10, callback_group=self.subscription_cb_group)
         
-        # Publish initial status
-        self._publish_status("READY")
+        # Timer
+        self.main_timer = self.create_timer(0.5, self.main_callback, callback_group=self.timer_cb_group)
         
-        self.get_logger().info("=" * 60)
-        self.get_logger().info("🔄 XArm5 Grasp Planner ready (CONTINUOUS MODE)")
-        self.get_logger().info("   System will automatically reset after each grasp cycle")
-        self.get_logger().info("=" * 60)
-
-    def _publish_status(self, status: str):
-        """Publish current cycle status for coordination"""
-        msg = String()
-        msg.data = json.dumps({
-            "status": status,
-            "state": self.current_state.value,
-            "cycle_count": self.cycle_count,
-            "timestamp": time.time()
-        })
-        self.cycle_status_pub.publish(msg)
-        self.get_logger().info(f"📡 Status: {status} (cycle #{self.cycle_count})")
-
-    def _signal_reset_detection(self):
-        """Signal FoundationPose to reset and start new detection"""
-        msg = Bool()
-        msg.data = True
-        self.reset_detection_pub.publish(msg)
-        self.get_logger().info("📡 Signaled: Reset detection (ready for new objects)")
-
-    def _reset_for_new_cycle(self):
-        """Reset all state variables for a new detection cycle"""
-        self.number_of_detected_objects = 0
-        self.transformed_detected_objects_to_base = defaultdict(dict)
-        self.grspbl_dtObjs = defaultdict(dict)
-        self.ready_to_grasp = False
-        self.num_objs_to_grasp = 0
-        self.last_msg_time = None
-        self.current_state = GraspState.IDLE
+        self.get_logger().info("2-BIN Grasp Node ready!")
+        self.get_logger().info(f"  GOOD bin:   Y={self.BIN_GOOD_LOW[1]}mm")
+        self.get_logger().info(f"  DEFECT bin: Y={self.BIN_DEFECT_LOW[1]}mm")
+        self.get_logger().info(f"  Configured objects: {list(self.GRASP_CONFIGS.keys())}")
+        self.get_logger().info(f"  C31 retry: max={self.C31_MAX_RETRIES}, yaw_inc={self.C31_YAW_INCREMENT}°")
         
-        self.get_logger().info("🔄 State reset - ready for new detection cycle")
+        time.sleep(2.0)
+        self._signal_ready()
 
     def _wait_for_services(self):
-        """Wait for all required services to be available"""
         services = [
             (self.motion_ctrl_client, '/xarm/motion_enable'),
             (self.set_mode_client, '/xarm/set_mode'),
             (self.set_state_client, '/xarm/set_state'),
             (self.move_line_client, '/xarm/set_position'),
         ]
-        
         for client, name in services:
             while not client.wait_for_service(timeout_sec=2.0):
-                self.get_logger().info(f'Waiting for {name} service...')
-        
-        self.get_logger().info("All services available!")
+                self.get_logger().info(f'Waiting for {name}...')
+        self.get_logger().info("All services ready!")
 
     def _init_robot_sync(self):
-        """Initialize robot - called once at startup (can use blocking calls here)"""
+        """Initialize robot synchronously during startup."""
         # Motion enable
         req = SetInt16ById.Request()
         req.id = 8
         req.data = 1
         future = self.motion_ctrl_client.call_async(req)
         rclpy.spin_until_future_complete(self, future, timeout_sec=5.0)
-        if future.result():
-            self.get_logger().info(f"Motion ctrl: {future.result().message}")
         time.sleep(0.5)
         
-        # Set mode
+        # Mode
         req = SetInt16.Request()
         req.data = 0
         future = self.set_mode_client.call_async(req)
         rclpy.spin_until_future_complete(self, future, timeout_sec=5.0)
-        if future.result():
-            self.get_logger().info(f"Robot mode: {future.result().message}")
         time.sleep(0.5)
         
-        # Set state
+        # State
         req = SetInt16.Request()
         req.data = 0
         future = self.set_state_client.call_async(req)
         rclpy.spin_until_future_complete(self, future, timeout_sec=5.0)
-        if future.result():
-            self.get_logger().info(f"Robot state: {future.result().message}")
         time.sleep(0.5)
 
-        # Initialize gripper
-        if not self.init_gripper():
-            self.get_logger().error("Failed to initialize gripper!")
-        else:
-            # Test gripper
-            self.get_logger().info("Testing gripper...")
-            self._call_gripper_sync(0)    # Close
-            time.sleep(1)
-            self._call_gripper_sync(850)  # Open
-            time.sleep(1)
-
-        # Move to starting positions
-        self.get_logger().info("Moving to starting positions...")
-        self._move_line_sync(self.PARALLEL_POSITION, velo=160.0, acc=200.0)
-        time.sleep(1)
-        self._move_line_sync(self.INSPECTION_POSITION, velo=160.0, acc=200.0)
+        # Gripper
+        self._init_gripper()
+        
+        # Move to start
+        self.get_logger().info("Moving to start position...")
+        self._move_sync(self.PARALLEL_POSITION)
+        time.sleep(0.5)
+        self._move_sync(self.INSPECTION_POSITION)
         self.is_robot_in_motion = False
-        time.sleep(2.0)
+        time.sleep(1.0)
 
-    def init_gripper(self):
-        """Initialize xArm gripper"""
-        self.get_logger().info("Initializing xArm gripper...")
-        
-        # 1. Enable gripper
-        if not self.gripper_enable_client.wait_for_service(timeout_sec=5.0):
-            self.get_logger().error("Gripper enable service not available!")
-            return False
-        
-        req = SetInt16.Request()
-        req.data = 1  # 1 = enable
-        future = self.gripper_enable_client.call_async(req)
-        
-        timeout = 5.0
-        start = time.time()
-        while not future.done():
-            if time.time() - start > timeout:
-                self.get_logger().error("Gripper enable timed out")
-                return False
-            time.sleep(0.1)
-        
-        result = future.result()
-        if result is None or result.ret != 0:
-            self.get_logger().error(f"Failed to enable gripper: {result}")
-            return False
-        self.get_logger().info("✅ Gripper enabled")
+    def _init_gripper(self):
+        """Initialize gripper synchronously."""
+        # Enable
+        if self.gripper_enable_client.wait_for_service(timeout_sec=5.0):
+            req = SetInt16.Request()
+            req.data = 1
+            future = self.gripper_enable_client.call_async(req)
+            rclpy.spin_until_future_complete(self, future, timeout_sec=5.0)
         time.sleep(0.3)
         
-        # 2. Set gripper mode (0 = position control)
-        if not self.gripper_mode_client.wait_for_service(timeout_sec=5.0):
-            self.get_logger().error("Gripper mode service not available!")
-            return False
-        
-        req = SetInt16.Request()
-        req.data = 0
-        future = self.gripper_mode_client.call_async(req)
-        
-        start = time.time()
-        while not future.done():
-            if time.time() - start > timeout:
-                self.get_logger().error("Gripper mode set timed out")
-                return False
-            time.sleep(0.1)
-        
-        result = future.result()
-        if result is None or result.ret != 0:
-            self.get_logger().error(f"Failed to set gripper mode: {result}")
-            return False
-        self.get_logger().info("✅ Gripper mode set to position control")
+        # Mode
+        if self.gripper_mode_client.wait_for_service(timeout_sec=5.0):
+            req = SetInt16.Request()
+            req.data = 0
+            future = self.gripper_mode_client.call_async(req)
+            rclpy.spin_until_future_complete(self, future, timeout_sec=5.0)
         time.sleep(0.3)
         
-        # 3. Set gripper speed
-        if not self.gripper_speed_client.wait_for_service(timeout_sec=5.0):
-            self.get_logger().error("Gripper speed service not available!")
-            return False
+        # Speed
+        if self.gripper_speed_client.wait_for_service(timeout_sec=5.0):
+            req = SetFloat32.Request()
+            req.data = 2000.0
+            future = self.gripper_speed_client.call_async(req)
+            rclpy.spin_until_future_complete(self, future, timeout_sec=5.0)
         
-        req = SetFloat32.Request()
-        req.data = 2000.0
-        future = self.gripper_speed_client.call_async(req)
-        
-        start = time.time()
-        while not future.done():
-            if time.time() - start > timeout:
-                self.get_logger().error("Gripper speed set timed out")
-                return False
-            time.sleep(0.1)
-        
-        result = future.result()
-        if result is None or result.ret != 0:
-            self.get_logger().error(f"Failed to set gripper speed: {result}")
-            return False
-        self.get_logger().info("✅ Gripper speed set to 2000")
-        
-        return True
+        # Test
+        self._gripper_sync(0)
+        time.sleep(0.5)
+        self._gripper_sync(self.GRIPPER_OPEN)
+        time.sleep(0.5)
+        self.get_logger().info("Gripper ready")
 
-    def _call_gripper_sync(self, position):
-        """Synchronous gripper call for initialization"""
-        if not self.gripper_position_client.wait_for_service(timeout_sec=5.0):
-            self.get_logger().error("Gripper position service not available!")
-            return False
+    def _signal_ready(self):
+        msg = Bool()
+        msg.data = True
+        self.robot_ready_pub.publish(msg)
+        self.get_logger().info("Signaled ready for detection")
+
+    def _validate_position(self, x_mm: float, y_mm: float, z_mm: float) -> Tuple[bool, str]:
+        """Validate if position is within workspace limits."""
+        limits = self.WORKSPACE_LIMITS
         
-        req = GripperMove.Request()
-        req.pos = float(position)
-        req.wait = True
-        req.timeout = 5.0
+        radius = math.sqrt(x_mm**2 + y_mm**2)
+        if radius > limits['radius_max']:
+            return False, f"radius {radius:.0f}mm > {limits['radius_max']}mm"
+        if radius < limits['radius_min']:
+            return False, f"radius {radius:.0f}mm < {limits['radius_min']}mm"
         
-        future = self.gripper_position_client.call_async(req)
-        rclpy.spin_until_future_complete(self, future, timeout_sec=10.0)
+        if z_mm < limits['z_min']:
+            return False, f"Z={z_mm:.0f}mm < {limits['z_min']}mm"
+        if z_mm > limits['z_max']:
+            return False, f"Z={z_mm:.0f}mm > {limits['z_max']}mm"
         
-        if future.result() is not None and future.result().ret == 0:
-            self.get_logger().info(f"✅ Gripper moved to {position}")
-            return True
-        return False
+        return True, "OK"
 
-    def _move_line_sync(self, position, velo=150.0, acc=150.0):
-        """Synchronous move for initialization"""
-        req = MoveCartesian.Request()
-        req.pose = [float(p) for p in position]
-        req.speed = float(velo)
-        req.acc = float(acc)
-        req.mvtime = 0.0
-        req.wait = True
-        req.timeout = -1.0
-        req.radius = -1.0
-        req.is_tool_coord = False
-        req.relative = False
-        req.motion_type = 1
-
-        self.get_logger().info(
-            f"🤖 Moving to: X={position[0]:.1f}, Y={position[1]:.1f}, Z={position[2]:.1f}mm"
-        )
-
-        future = self.move_line_client.call_async(req)
-        rclpy.spin_until_future_complete(self, future, timeout_sec=60.0)
-        
-        if future.result() is not None:
-            result = future.result()
-            if result.ret == 0:
-                self.get_logger().info(f"✅ Move completed: {result.message}")
-                return True
-            else:
-                self.get_logger().error(f"❌ Move failed (code {result.ret}): {result.message}")
-                return False
-        return False
-
-    def check_timeout(self):
-        if self.last_msg_time is None:
-            return
-        if not self.is_robot_in_motion:
-            time_since_last_msg = (self.get_clock().now() - self.last_msg_time).nanoseconds / 1e9
-            if time_since_last_msg > self.time_out_duration:
-                self.number_of_detected_objects = 0
-                self.transformed_detected_objects_to_base = defaultdict(dict)
-                self.grspbl_dtObjs = defaultdict(dict)
-                self.ready_to_grasp = False
-                self.num_objs_to_grasp = 0
-                self.get_logger().warn(f"Timeout: No objects for {time_since_last_msg:.1f}s")
-
-    def transformed_detObjects_callback(self, msg: String):
-        # Don't accept new objects while robot is moving or in certain states
+    def transformed_callback(self, msg: String):
         if self.is_robot_in_motion:
             return
-        if self.current_state not in [GraspState.IDLE, GraspState.WAITING_FOR_DETECTION]:
-            return
-            
+
         self.last_msg_time = self.get_clock().now()
-        transformed_detected_objects_to_base = json.loads(msg.data)
-        self.number_of_detected_objects = len(transformed_detected_objects_to_base)
 
-        self.get_logger().info(f"Received {self.number_of_detected_objects} transformed objects")
+        try:
+            data = json.loads(msg.data)
+        except json.JSONDecodeError as e:
+            self.get_logger().error(f"JSON decode error: {e}")
+            return
 
+        num = len(data)
+        if num == 0:
+            return
+
+        self.get_logger().info(f"\n{'='*50}")
+        self.get_logger().info(f"Received {num} object(s)")
+        
         self.grspbl_dtObjs = {}
         counter = 0
         
-        for i in range(1, self.number_of_detected_objects + 1):
-            obj_in = transformed_detected_objects_to_base[f"Object_{i}"]
+        for obj_key, obj in data.items():
+            # Skip if not graspable
+            if not obj.get("Grasp", False):
+                self.get_logger().warn(f"{obj_key}: Not graspable")
+                continue
             
             # Convert to mm
-            x_mm = obj_in["X"] * 1000
-            y_mm = obj_in["Y"] * 1000
-            z_mm = obj_in["Z"] * 1000
+            x_mm = obj["X"] * 1000
+            y_mm = obj["Y"] * 1000
+            z_mm = obj["Z"] * 1000
             
-            # Workspace validation
-            radius = math.sqrt(x_mm**2 + y_mm**2)
-            
-            if radius > 650:
-                self.get_logger().warn(
-                    f"Object_{i} ({obj_in['Name']}) TOO FAR: {radius:.1f}mm > 650mm"
-                )
-                continue
-                
-            if radius < 100:
-                self.get_logger().warn(
-                    f"Object_{i} ({obj_in['Name']}) TOO CLOSE: {radius:.1f}mm < 100mm"
-                )
+            # Validate position
+            valid, reason = self._validate_position(x_mm, y_mm, z_mm)
+            if not valid:
+                self.get_logger().warn(f"{obj_key}: Out of reach - {reason}")
                 continue
             
-            if z_mm < -10 or z_mm > 500:
-                self.get_logger().warn(
-                    f"Object_{i} ({obj_in['Name']}) Z={z_mm:.1f}mm out of range (-10 to 500mm)"
-                )
-                continue
-            
+            # Clamp Z to safe minimum
             if z_mm < 20:
-                self.get_logger().warn(
-                    f"Object_{i} ({obj_in['Name']}) detected at Z={z_mm:.1f}mm - "
-                    f"adjusting to minimum safe Z=30mm"
-                )
                 z_mm = 30.0
             
-            # Only process graspable objects
-            if obj_in["Grasp"]:
-                obj_out = f"Object_{counter + 1}"
-                
-                self.grspbl_dtObjs[obj_out] = {
-                    "Name": obj_in["Name"],
-                    "X": x_mm,
-                    "Y": y_mm,
-                    "Z": z_mm,
-                    "Roll": math.radians(180.0),
-                    "Pitch": math.radians(0.0),
-                    "Yaw": math.radians(0.0)
-                }
-                
-                self.get_logger().info(
-                    f"✅ {obj_out}: {obj_in['Name']} at "
-                    f"[X={x_mm:.1f}, Y={y_mm:.1f}, Z={z_mm:.1f}]mm, "
-                    f"radius={radius:.1f}mm → "
-                    f"Roll=180°, Pitch=0°, Yaw=0°"
-                )
-                counter += 1
-            else:
-                self.get_logger().info(
-                    f"❌ Object_{i} ({obj_in['Name']}) not graspable "
-                    f"(original R={obj_in['Roll']:.1f}°, P={obj_in['Pitch']:.1f}°)"
-                )
+            is_defect = obj.get("IsAnomaly", False)
+            
+            # Get yaw from transformer (already in degrees)
+            yaw_deg = obj.get("Yaw", 0.0)
+            
+            counter += 1
+            new_key = f"Object_{counter}"
+            
+            self.grspbl_dtObjs[new_key] = {
+                "Name": obj.get("Name", "unknown"),
+                "X": x_mm,
+                "Y": y_mm,
+                "Z": z_mm,
+                "Yaw_deg": yaw_deg,  # Store in degrees
+                "IsDefect": is_defect,
+                "AnomalyScore": obj.get("AnomalyScore", 1.0),
+            }
+            
+            status = "DEFECT" if is_defect else "GOOD"
+            self.get_logger().info(f"{new_key}: {obj.get('Name')} [{status}] at [{x_mm:.0f}, {y_mm:.0f}, {z_mm:.0f}]mm Yaw={yaw_deg:.1f}°")
 
         self.num_objs_to_grasp = counter
-        if self.num_objs_to_grasp > 0:
+        if counter > 0:
             self.ready_to_grasp = True
-            self.get_logger().info(f"🎯 Ready to grasp {self.num_objs_to_grasp} object(s)")
+            self.get_logger().info(f"Ready to grasp {counter} object(s)")
         else:
-            self.get_logger().warn("No graspable objects in workspace")
+            self.get_logger().warn("No graspable objects found")
 
     def main_callback(self):
-        """Timer callback - checks if ready to grasp and starts grasp thread"""
         if not self.ready_to_grasp:
             return
-        
-        # Check if already running a grasp sequence
-        if self.grasp_thread is not None and self.grasp_thread.is_alive():
+        if self.grasp_thread and self.grasp_thread.is_alive():
             return
             
         self.ready_to_grasp = False
         self.is_robot_in_motion = True
-        self.current_state = GraspState.GRASPING
-        
-        # Publish status
-        self._publish_status("GRASPING")
-        
-        # Run grasp sequence in separate thread to avoid blocking
-        self.grasp_thread = threading.Thread(target=self._run_grasp_sequence_continuous)
+        self.stop_requested = False
+        self.grasp_thread = threading.Thread(target=self._run_grasp_sequence, daemon=True)
         self.grasp_thread.start()
 
-    def _run_grasp_sequence_continuous(self):
-        """
-        Run the grasp sequence in a separate thread.
-        After completion, automatically reset for new cycle.
-        """
-        self.get_logger().info(f"\n{'='*60}")
-        self.get_logger().info(f"🚀 CYCLE #{self.cycle_count + 1}: Starting grasp sequence")
-        self.get_logger().info(f"   Objects to grasp: {self.num_objs_to_grasp}")
-        self.get_logger().info(f"{'='*60}")
+    def _run_grasp_sequence(self):
+        """Main grasp sequence with retry support."""
+        self.get_logger().info(f"Starting grasp sequence for {self.num_objs_to_grasp} object(s)")
         
-        objects_grasped = 0
+        # Reset the max retry flag at start of new sequence
+        self.max_retry_reset_triggered = False
         
         try:
             for i in range(self.num_objs_to_grasp):
+                if self.stop_requested:
+                    break
+                
+                # Check if max retry reset was triggered - skip remaining objects
+                if self.max_retry_reset_triggered:
+                    self.get_logger().warn("Max retry reset triggered - skipping remaining objects")
+                    break
+                    
                 obj_key = f"Object_{i+1}"
-                obj_name = self.grspbl_dtObjs[obj_key]["Name"]
+                obj = self.grspbl_dtObjs.get(obj_key)
                 
-                self.get_logger().info(f"\n{'─'*40}")
-                self.get_logger().info(f"📦 Grasping {obj_key}: {obj_name}")
-                self.get_logger().info(f"{'─'*40}")
+                if obj is None:
+                    continue
                 
-                # 1. Move to parallel/safe position
-                if not self._call_move_service(self.PARALLEL_POSITION, velo=100.0, acc=100.0):
-                    self.get_logger().error(f"Failed to reach parallel position")
+                success = self._grasp_single_object(obj, obj_key)
+                
+                # Check again after grasp attempt
+                if self.max_retry_reset_triggered:
+                    self.get_logger().warn("Max retry reset triggered - skipping remaining objects")
                     break
-                time.sleep(0.5)
                 
-                # 2. Calculate approach position (100mm above object)
-                approach_pos = [
-                    self.grspbl_dtObjs[obj_key]["X"] + self.OBJConfigs[obj_name]["x_offset"],
-                    self.grspbl_dtObjs[obj_key]["Y"] + self.OBJConfigs[obj_name]["y_offset"],
-                    self.OBJConfigs[obj_name]["Z"] + 100,
-                    self.grspbl_dtObjs[obj_key]["Roll"],
-                    self.grspbl_dtObjs[obj_key]["Pitch"],
-                    self.grspbl_dtObjs[obj_key]["Yaw"]
-                ]
-                
-                self.get_logger().info(f"Moving to approach position (100mm above grasp)")
-                if not self._call_move_service(approach_pos, velo=60.0, acc=120.0):
-                    self.get_logger().error(f"Failed to reach approach position")
-                    break
-                time.sleep(0.5)
-                
-                # 3. Move down to grasp height
-                grasp_pos = [
-                    self.grspbl_dtObjs[obj_key]["X"] + self.OBJConfigs[obj_name]["x_offset"],
-                    self.grspbl_dtObjs[obj_key]["Y"] + self.OBJConfigs[obj_name]["y_offset"],
-                    self.OBJConfigs[obj_name]["Z"],
-                    self.grspbl_dtObjs[obj_key]["Roll"],
-                    self.grspbl_dtObjs[obj_key]["Pitch"],
-                    self.grspbl_dtObjs[obj_key]["Yaw"]
-                ]
-                
-                self.get_logger().info(f"Moving down to grasp height")
-                if not self._call_move_service(grasp_pos, velo=80.0, acc=100.0):
-                    self.get_logger().error(f"Failed to reach grasp position")
-                    break
-                time.sleep(0.5)
-                
-                # 4. Close gripper
-                self._set_collision_sensitivity(0)
-                self._call_gripper(self.OBJConfigs[obj_name]["GRASP"])
-                time.sleep(1.5)
-                
-                # 5. Lift up
-                self.get_logger().info(f"Lifting object")
-                if not self._call_move_service(approach_pos, velo=150.0, acc=150.0):
-                    self.get_logger().error(f"Failed to lift object")
-                    break
-                time.sleep(0.5)
-                
-                # 6. Return to parallel
-                if not self._call_move_service(self.PARALLEL_POSITION, velo=150.0, acc=180.0):
-                    self.get_logger().error(f"Failed to return to parallel")
-                    break
-                time.sleep(0.5)
-                
-                # 7. Move to drop box
-                self.get_logger().info(f"Moving to drop box")
-                if not self._call_move_service(self.DROP_BOX_POSITION_STATE_1, velo=150.0, acc=180.0):
-                    self.get_logger().error(f"Failed to reach drop box position 1")
-                    break
-                time.sleep(0.5)
-                
-                if not self._call_move_service(self.DROP_BOX_POSITION_STATE_2, velo=150.0, acc=150.0):
-                    self.get_logger().error(f"Failed to reach drop box position 2")
-                    break
-                time.sleep(0.5)
-                
-                # 8. Release object
-                self.get_logger().info(f"Releasing object")
-                self._set_collision_sensitivity(3)
-                self._call_gripper(850)
-                time.sleep(1.5)
-                
-                # 9. Return to safe position
-                if not self._call_move_service(self.DROP_BOX_POSITION_STATE_1, velo=150.0, acc=200.0):
-                    self.get_logger().error(f"Failed to return from drop box")
-                    break
-                time.sleep(0.5)
-                
-                if not self._call_move_service(self.PARALLEL_POSITION, velo=150.0, acc=200.0):
-                    self.get_logger().error(f"Failed to return to parallel")
-                    break
-                time.sleep(0.5)
-                
-                objects_grasped += 1
-                self.get_logger().info(f"✅ Successfully grasped and placed {obj_name}")
+                if not success:
+                    # Try once more after recovery
+                    self.get_logger().warn(f"Retry for {obj_key}...")
+                    self._recover_from_error()
+                    success = self._grasp_single_object(obj, obj_key)
+                    
+                    # Check again after retry
+                    if self.max_retry_reset_triggered:
+                        self.get_logger().warn("Max retry reset triggered - skipping remaining objects")
+                        break
+                    
+                    if not success:
+                        self.stats['failed'] += 1
+                        self.get_logger().error(f"Failed to grasp {obj_key} after retry")
 
-            # =============================================
-            # NEW: Continuous operation - reset for next cycle
-            # =============================================
-            self.current_state = GraspState.RESETTING
-            self._publish_status("RESETTING")
+            # Only move to inspection if not already there from max retry reset
+            if not self.max_retry_reset_triggered:
+                # Return to inspection position
+                self._move(self.PARALLEL_POSITION, velo=100.0, acc=1200.0)
+                time.sleep(0.3)
+                self._move(self.INSPECTION_POSITION, velo=100.0, acc=1200.0)
             
-            # Return to inspection position
-            self.get_logger().info(f"\n{'─'*40}")
-            self.get_logger().info(f"🔄 Returning to inspection position...")
-            self.get_logger().info(f"{'─'*40}")
-            self._call_move_service(self.INSPECTION_POSITION, velo=150.0, acc=200.0)
-            
-            # Update cycle count
             self.cycle_count += 1
             
-            self.get_logger().info(f"\n{'='*60}")
-            self.get_logger().info(f"🎉 CYCLE #{self.cycle_count} COMPLETED!")
-            self.get_logger().info(f"   Objects grasped: {objects_grasped}/{self.num_objs_to_grasp}")
-            self.get_logger().info(f"{'='*60}")
-            
-            # Wait a moment before signaling for new detection
-            time.sleep(2.0)
-            
-            # Signal for new detection
-            self.current_state = GraspState.WAITING_FOR_DETECTION
-            self._publish_status("WAITING_FOR_DETECTION")
-            self._signal_reset_detection()
-            
-            # Reset state for new cycle
-            self._reset_for_new_cycle()
-            
-            self.get_logger().info(f"\n🔄 Ready for next cycle - waiting for new objects...")
-            self.get_logger().info(f"   Place objects in workspace and they will be detected automatically")
+            self.get_logger().info(f"\n{'='*50}")
+            self.get_logger().info(f"DONE! Good={self.stats['good']}, Defect={self.stats['defect']}, "
+                                   f"Failed={self.stats['failed']}, Total={self.stats['total']}")
+            self.get_logger().info(f"Cycle {self.cycle_count} completed")
+            self.get_logger().info(f"{'='*50}\n")
             
         except Exception as e:
-            self.get_logger().error(f"Exception during grasp sequence: {str(e)}")
-            import traceback
+            self.get_logger().error(f"Grasp sequence error: {e}")
             self.get_logger().error(traceback.format_exc())
-            
-            # Even on error, try to reset
-            self._publish_status("ERROR_RECOVERY")
-            self._call_move_service(self.INSPECTION_POSITION, velo=100.0, acc=100.0)
-            self._reset_for_new_cycle()
-            
+            self._recover_from_error()
         finally:
             self.is_robot_in_motion = False
+            self.current_state = GraspState.IDLE
+            self.max_retry_reset_triggered = False  # Reset flag
+            time.sleep(1.0)
+            self._signal_ready()
 
-    def _call_move_service(self, position, velo=100.0, acc=100.0, retry_on_error=True):
-        """Call move service with proper timeout handling."""
+    def _grasp_single_object(self, obj: dict, obj_key: str) -> bool:
+        """Grasp a single object. Returns True on success."""
+        is_defect = obj["IsDefect"]
+        obj_name = obj["Name"]
+        
+        # Select bin
+        if is_defect:
+            bin_high, bin_low = self.BIN_DEFECT_HIGH, self.BIN_DEFECT_LOW
+            bin_name = "DEFECT"
+            self.stats['defect'] += 1
+        else:
+            bin_high, bin_low = self.BIN_GOOD_HIGH, self.BIN_GOOD_LOW
+            bin_name = "GOOD"
+            self.stats['good'] += 1
+        self.stats['total'] += 1
+        
+        status = "DEFECT" if is_defect else "GOOD"
+        self.get_logger().info(f"\n{'='*50}")
+        self.get_logger().info(f"Grasping: {obj_name} [{status}] → {bin_name} bin")
+        
+        # Get config (case-insensitive)
+        obj_name_lower = obj_name.lower() if obj_name else ""
+        config = self.GRASP_CONFIGS.get(obj_name_lower, self.DEFAULT_GRASP_CONFIG)
+        
+        # Determine yaw
+        # If config has yaw_override, use it; otherwise use detected yaw
+        yaw_override = config.get("yaw_override")
+        if yaw_override is not None:
+            base_yaw_deg = yaw_override
+            self.get_logger().info(f"Using yaw_override: {yaw_override}°")
+        else:
+            base_yaw_deg = obj["Yaw_deg"]
+            self.get_logger().info(f"Using detected yaw: {obj['Yaw_deg']:.1f}°")
+        
+        self.get_logger().info(f"Config: Z={config['z_grasp']}mm, Gripper={config['gripper_pos']}")
+        
+        # Try grasp with C31 retry logic
+        return self._grasp_with_c31_retry(
+            obj=obj,
+            obj_key=obj_key,
+            config=config,
+            base_yaw_deg=base_yaw_deg,
+            bin_high=bin_high,
+            bin_low=bin_low,
+            bin_name=bin_name,
+            obj_name=obj_name
+        )
+
+    def _grasp_with_c31_retry(self, obj: dict, obj_key: str, config: dict,
+                               base_yaw_deg: float, bin_high: List[float], 
+                               bin_low: List[float], bin_name: str, obj_name: str) -> bool:
+        """
+        Attempt grasp with C31 collision error retry logic.
+        On C31 error: rotate yaw slightly and adjust position, then retry.
+        """
+        for retry in range(self.C31_MAX_RETRIES + 1):
+            # Calculate adjusted parameters for this attempt
+            yaw_adjustment = retry * self.C31_YAW_INCREMENT
+            x_adjustment = retry * self.C31_POS_OFFSET_X
+            y_adjustment = retry * self.C31_POS_OFFSET_Y
+            z_adjustment = retry * self.C31_Z_LIFT
+            
+            # Alternate direction of adjustments
+            direction = 1 if (retry % 2 == 0) else -1
+            yaw_adjustment *= direction
+            x_adjustment *= direction
+            
+            current_yaw_deg = base_yaw_deg + yaw_adjustment
+            current_x = obj["X"] + config["x_offset"] + x_adjustment
+            current_y = obj["Y"] + config["y_offset"] + y_adjustment
+            current_z_grasp = config["z_grasp"] + z_adjustment
+            
+            if retry > 0:
+                self.get_logger().warn(f"C31 RETRY {retry}/{self.C31_MAX_RETRIES}: "
+                                       f"Yaw={current_yaw_deg:.1f}° (+{yaw_adjustment:.1f}°), "
+                                       f"X_adj={x_adjustment:.1f}mm, Y_adj={y_adjustment:.1f}mm, "
+                                       f"Z_grasp={current_z_grasp:.1f}mm")
+            
+            grasp_yaw_rad = math.radians(current_yaw_deg)
+            
+            try:
+                # 1. Go to parallel/safe position
+                self.current_state = GraspState.APPROACHING
+                if not self._move(self.PARALLEL_POSITION, velo=100.0, acc=500.0):
+                    if self._is_c31_error():
+                        self._handle_c31_recovery()
+                        continue
+                    return False
+                time.sleep(0.3)
+                
+                # 2. Approach above object
+                approach_pos = [
+                    current_x,
+                    current_y,
+                    current_z_grasp + config["z_approach_offset"],
+                    math.radians(180),  # Roll: gripper pointing down
+                    0.0,                # Pitch
+                    grasp_yaw_rad       # Yaw
+                ]
+                if not self._move(approach_pos, velo=100.0, acc=800.0):
+                    if self._is_c31_error():
+                        self._handle_c31_recovery()
+                        continue
+                    return False
+                time.sleep(0.3)
+                
+                # 3. Open gripper
+                self._gripper(self.GRIPPER_OPEN)
+                time.sleep(0.3)
+                
+                # 4. Descend to grasp height (with reduced collision sensitivity)
+                self.current_state = GraspState.GRASPING
+                grasp_pos = [
+                    current_x,
+                    current_y,
+                    current_z_grasp,
+                    math.radians(180),
+                    0.0,
+                    grasp_yaw_rad
+                ]
+                self._set_collision(0)  # Disable collision during grasp
+                move_success = self._move(grasp_pos, velo=60.0, acc=300.0)
+                
+                if not move_success:
+                    self._set_collision(3)
+                    if self._is_c31_error():
+                        self._handle_c31_recovery()
+                        continue
+                    return False
+                time.sleep(0.3)
+                
+                # 5. Close gripper
+                if not self._gripper(config["gripper_pos"]):
+                    self.get_logger().warn("Gripper close may have failed")
+                time.sleep(0.3)
+                
+                # 6. Lift object
+                self.current_state = GraspState.LIFTING
+                if not self._move(approach_pos, velo=100.0, acc=1500.0):
+                    self._set_collision(3)
+                    self._gripper(self.GRIPPER_OPEN)
+                    if self._is_c31_error():
+                        self._handle_c31_recovery()
+                        continue
+                    return False
+                time.sleep(0.3)
+                
+                self._set_collision(3)  # Re-enable collision
+                
+                # 7. Move to parallel position
+                if not self._move(self.PARALLEL_POSITION, velo=100.0, acc=1500.0):
+                    self._gripper(self.GRIPPER_OPEN)
+                    if self._is_c31_error():
+                        self._handle_c31_recovery()
+                        continue
+                    return False
+                time.sleep(0.3)
+                
+                # 8. Move to bin (high first, then low)
+                self.current_state = GraspState.PLACING
+                if not self._move(bin_high, velo=100.0, acc=1500.0):
+                    self._gripper(self.GRIPPER_OPEN)
+                    if self._is_c31_error():
+                        self._handle_c31_recovery()
+                        continue
+                    return False
+                time.sleep(0.3)
+                
+                self._set_collision(0)  # Reduce collision sensitivity for placing
+                if not self._move(bin_low, velo=100.0, acc=800.0):
+                    self._set_collision(3)
+                    self._gripper(self.GRIPPER_OPEN)
+                    if self._is_c31_error():
+                        self._handle_c31_recovery()
+                        continue
+                    return False
+                time.sleep(0.3)
+                
+                # 9. Release object
+                self._gripper(self.GRIPPER_OPEN)
+                time.sleep(0.5)
+                self._set_collision(3)
+                
+                # 10. Retreat from bin
+                self.current_state = GraspState.RETURNING
+                if not self._move(bin_high, velo=100.0, acc=800.0):
+                    if self._is_c31_error():
+                        self._handle_c31_recovery()
+                        continue
+                    return False
+                time.sleep(0.2)
+                
+                self.get_logger().info(f"Successfully placed {obj_name} in {bin_name} bin")
+                return True
+                
+            except Exception as e:
+                self.get_logger().error(f"Grasp error for {obj_key}: {e}")
+                self._set_collision(3)
+                self._gripper(self.GRIPPER_OPEN)
+                
+                if self._is_c31_error():
+                    self._handle_c31_recovery()
+                    continue
+                return False
+        
+        self.get_logger().error(f"Failed after {self.C31_MAX_RETRIES} C31 retries for {obj_key}")
+        self.get_logger().warn("="*50)
+        self.get_logger().warn("MAX C31 RETRIES EXHAUSTED - RESETTING CYCLE")
+        self.get_logger().warn("="*50)
+        
+        # Return to inspection position and reset for new detection
+        self._reset_after_max_retries()
+        return False
+    
+    def _reset_after_max_retries(self):
+        """Reset to inspection position and signal for new detection after max retries."""
+        try:
+            # 1. Make sure gripper is open
+            self._gripper(self.GRIPPER_OPEN)
+            time.sleep(0.3)
+            
+            # 2. Clear any errors
+            if self.clear_error_client.wait_for_service(timeout_sec=2.0):
+                req = Call.Request()
+                future = self.clear_error_client.call_async(req)
+                self._wait_future(future, timeout=5.0)
+            time.sleep(0.3)
+            
+            # 3. Re-enable motion
+            req = SetInt16ById.Request()
+            req.id = 8
+            req.data = 1
+            future = self.motion_ctrl_client.call_async(req)
+            self._wait_future(future, timeout=5.0)
+            time.sleep(0.3)
+            
+            # 4. Set mode and state
+            req = SetInt16.Request()
+            req.data = 0
+            future = self.set_mode_client.call_async(req)
+            self._wait_future(future, timeout=5.0)
+            time.sleep(0.3)
+            
+            req = SetInt16.Request()
+            req.data = 0
+            future = self.set_state_client.call_async(req)
+            self._wait_future(future, timeout=5.0)
+            time.sleep(0.3)
+            
+            # 5. Re-enable collision detection
+            self._set_collision(3)
+            
+            # 6. Move to safe positions
+            self.get_logger().info("Moving to inspection position for reset...")
+            self._move(self.PARALLEL_POSITION, velo=80.0, acc=150.0)
+            time.sleep(0.3)
+            self._move(self.INSPECTION_POSITION, velo=80.0, acc=150.0)
+            time.sleep(0.5)
+            
+            # 7. Clear current grasp queue - skip remaining objects
+            self.grspbl_dtObjs = {}
+            self.num_objs_to_grasp = 0
+            
+            self.get_logger().info("Reset complete - signaling ready for new detection")
+            
+            # Set flag to skip remaining objects in current batch
+            self.max_retry_reset_triggered = True
+            
+        except Exception as e:
+            self.get_logger().error(f"Reset after max retries failed: {e}")
+
+    def _is_c31_error(self) -> bool:
+        """
+        Check if the last error was a C31 collision error.
+        C31 = Collision detected (payload error / excessive force).
+        This is a simplified check - in production you'd read robot state.
+        """
+        # Note: In a full implementation, you would check the robot's error code
+        # via /xarm/robot_states or a dedicated error service.
+        # For now, we assume any movement failure after enabling collision 
+        # detection could be C31-related and worth retrying.
+        return True  # Simplified: always allow retry
+
+    def _handle_c31_recovery(self):
+        """Handle recovery from C31 collision error."""
+        self.get_logger().warn("="*40)
+        self.get_logger().warn("C31 COLLISION RECOVERY")
+        self.get_logger().warn("="*40)
+        
+        try:
+            # 1. Clear error
+            if self.clear_error_client.wait_for_service(timeout_sec=2.0):
+                req = Call.Request()
+                future = self.clear_error_client.call_async(req)
+                self._wait_future(future, timeout=5.0)
+            time.sleep(0.3)
+            
+            # 2. Re-enable motion
+            req = SetInt16ById.Request()
+            req.id = 8
+            req.data = 1
+            future = self.motion_ctrl_client.call_async(req)
+            self._wait_future(future, timeout=5.0)
+            time.sleep(0.3)
+            
+            # 3. Set mode
+            req = SetInt16.Request()
+            req.data = 0
+            future = self.set_mode_client.call_async(req)
+            self._wait_future(future, timeout=5.0)
+            time.sleep(0.3)
+            
+            # 4. Set state
+            req = SetInt16.Request()
+            req.data = 0
+            future = self.set_state_client.call_async(req)
+            self._wait_future(future, timeout=5.0)
+            time.sleep(0.3)
+            
+            # 5. Open gripper
+            self._gripper(self.GRIPPER_OPEN)
+            time.sleep(0.3)
+            
+            # 6. Set collision sensitivity
+            self._set_collision(3)
+            
+            self.get_logger().info("C31 recovery complete, ready for retry")
+            
+        except Exception as e:
+            self.get_logger().error(f"C31 recovery failed: {e}")
+
+    def _recover_from_error(self):
+        """Comprehensive error recovery."""
+        self.get_logger().warn("="*50)
+        self.get_logger().warn("ERROR RECOVERY INITIATED")
+        self.get_logger().warn("="*50)
+        self.current_state = GraspState.ERROR
+        
+        try:
+            # 1. Clear error
+            if self.clear_error_client.wait_for_service(timeout_sec=2.0):
+                req = Call.Request()
+                future = self.clear_error_client.call_async(req)
+                self._wait_future(future, timeout=5.0)
+            time.sleep(0.5)
+            
+            # 2. Re-enable motion
+            req = SetInt16ById.Request()
+            req.id = 8
+            req.data = 1
+            future = self.motion_ctrl_client.call_async(req)
+            self._wait_future(future, timeout=5.0)
+            time.sleep(0.5)
+            
+            # 3. Set mode
+            req = SetInt16.Request()
+            req.data = 0
+            future = self.set_mode_client.call_async(req)
+            self._wait_future(future, timeout=5.0)
+            time.sleep(0.3)
+            
+            # 4. Set state
+            req = SetInt16.Request()
+            req.data = 0
+            future = self.set_state_client.call_async(req)
+            self._wait_future(future, timeout=5.0)
+            time.sleep(0.5)
+            
+            # 5. Open gripper
+            self._gripper(self.GRIPPER_OPEN)
+            time.sleep(0.5)
+            
+            # 6. Re-enable collision
+            self._set_collision(3)
+            
+            # 7. Move to safe positions
+            self.get_logger().info("Moving to safe position...")
+            if self._move(self.PARALLEL_POSITION, velo=200.0, acc=1500.0):
+                time.sleep(0.3)
+                self._move(self.INSPECTION_POSITION, velo=200.0, acc=1500.0)
+            
+            self.get_logger().info("Recovery complete")
+            self.current_state = GraspState.IDLE
+            self._signal_ready() # Re-trigger detection if needed
+            
+        except Exception as e:
+            self.get_logger().error(f"Recovery failed: {e}")
+
+    def _wait_future(self, future, timeout: float = 5.0):
+        """Wait for a future to complete with timeout."""
+        start = time.time()
+        while not future.done():
+            if time.time() - start > timeout:
+                return False
+            time.sleep(0.3)
+        return True
+
+    def _move(self, pos: List[float], velo: float = 100.0, acc: float = 200.0) -> bool:
+        """Move robot to position. Returns True on success."""
         req = MoveCartesian.Request()
-        req.pose = [float(p) for p in position]
+        req.pose = [float(p) for p in pos]
         req.speed = float(velo)
         req.acc = float(acc)
         req.mvtime = 0.0
@@ -713,149 +844,90 @@ class FoundationPoseGraspXarmApiContinuous(Node):
         req.relative = False
         req.motion_type = 1
 
-        self.get_logger().info(
-            f"🤖 Moving to: X={position[0]:.1f}, Y={position[1]:.1f}, Z={position[2]:.1f}mm | "
-            f"R={math.degrees(position[3]):.1f}°, P={math.degrees(position[4]):.1f}°, Y={math.degrees(position[5]):.1f}° | "
-            f"v={velo:.1f}mm/s"
-        )
-
         future = self.move_line_client.call_async(req)
         
-        timeout_sec = 60.0
-        start_time = time.time()
-        
-        while not future.done():
-            if time.time() - start_time > timeout_sec:
-                self.get_logger().error(f"❌ Move service call timed out after {timeout_sec}s")
-                return False
-            time.sleep(0.1)
-        
-        if future.result() is not None:
-            result = future.result()
-            if result.ret == 0:
-                self.get_logger().info(f"✅ Move completed: {result.message}")
-                return True
-            else:
-                self.get_logger().error(f"❌ Move failed (code {result.ret}): {result.message}")
-                if retry_on_error and result.ret in [1, 9, -9]:
-                    self.get_logger().warn("🔄 Attempting error recovery...")
-                    if self._clear_error_and_reset():
-                        time.sleep(0.5)
-                        return self._call_move_service(position, velo, acc, retry_on_error=False)
-                return False
-        else:
-            self.get_logger().error('❌ Move service call failed - no result')
+        if not self._wait_future(future, timeout=self.MOVE_TIMEOUT):
+            self.get_logger().error("Move timeout")
             return False
-
-    def _call_gripper(self, position):
-        """Move xArm gripper to specified position."""
-        self.get_logger().info(f"🤖 Gripper → {position}")
-        
-        if not self.gripper_position_client.wait_for_service(timeout_sec=5.0):
-            self.get_logger().error("Gripper position service not available!")
-            return False
-        
-        req = GripperMove.Request()
-        req.pos = float(position)
-        req.wait = True
-        req.timeout = 5.0
-        
-        future = self.gripper_position_client.call_async(req)
-        
-        timeout_sec = 10.0
-        start_time = time.time()
-        
-        while not future.done():
-            if time.time() - start_time > timeout_sec:
-                self.get_logger().error(f"❌ Gripper move timed out after {timeout_sec}s")
-                return False
-            time.sleep(0.1)
-        
-        result = future.result()
-        if result is not None:
-            if result.ret == 0:
-                self.get_logger().info(f"✅ Gripper moved to {position}")
-                return True
-            else:
-                self.get_logger().error(f"❌ Gripper move failed (code {result.ret}): {result.message}")
-                return False
-        else:
-            self.get_logger().error("❌ Gripper service call failed - no result")
-            return False
-
-    def _clear_error_and_reset(self):
-        """Clear robot error and reset state"""
-        self.get_logger().info("Clearing robot error...")
-        
-        if self.clear_error_client.wait_for_service(timeout_sec=2.0):
-            req = Call.Request()
-            future = self.clear_error_client.call_async(req)
-            
-            timeout = 5.0
-            start = time.time()
-            while not future.done():
-                if time.time() - start > timeout:
-                    return False
-                time.sleep(0.1)
-            
-            result = future.result()
-            if result and result.ret == 0:
-                self.get_logger().info("✅ Error cleared")
-        
-        time.sleep(0.3)
-        
-        req = SetInt16.Request()
-        req.data = 0
-        future = self.set_state_client.call_async(req)
-        
-        start = time.time()
-        while not future.done():
-            if time.time() - start > 5.0:
-                return False
-            time.sleep(0.1)
         
         result = future.result()
         if result and result.ret == 0:
-            self.get_logger().info("✅ Robot state reset")
-            time.sleep(0.5)
             return True
-        return False
+        else:
+            msg = result.message if result else 'no result'
+            ret_code = result.ret if result else 'N/A'
+            self.get_logger().error(f"Move failed (ret={ret_code}): {msg}")
+            return False
 
-    def _set_collision_sensitivity(self, level):
-        """Set collision sensitivity level."""
-        self.get_logger().info(f"Setting collision sensitivity to {level}")
-        
-        if not self.set_collision_sensitivity_client.wait_for_service(timeout_sec=2.0):
-            self.get_logger().warn("Collision sensitivity service not available")
+    def _move_sync(self, pos: List[float], velo: float = 60.0) -> bool:
+        """Synchronous move during initialization."""
+        req = MoveCartesian.Request()
+        req.pose = [float(p) for p in pos]
+        req.speed = float(velo)
+        req.acc = 100.0
+        req.mvtime = 0.0
+        req.wait = True
+        req.timeout = -1.0
+        req.radius = -1.0
+        req.is_tool_coord = False
+        req.relative = False
+        req.motion_type = 1
+        future = self.move_line_client.call_async(req)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=self.MOVE_TIMEOUT)
+        return future.result() and future.result().ret == 0
+
+    def _gripper(self, pos: float) -> bool:
+        """Set gripper position. Returns True on success."""
+        if not self.gripper_position_client.wait_for_service(timeout_sec=2.0):
+            self.get_logger().warn("Gripper service not available")
             return False
         
-        req = SetInt16.Request()
-        req.data = level
-        future = self.set_collision_sensitivity_client.call_async(req)
+        req = GripperMove.Request()
+        req.pos = float(pos)
+        req.wait = True
+        req.timeout = self.GRIPPER_TIMEOUT
         
-        start = time.time()
-        while not future.done():
-            if time.time() - start > 5.0:
-                return False
-            time.sleep(0.1)
+        future = self.gripper_position_client.call_async(req)
+        
+        if not self._wait_future(future, timeout=self.GRIPPER_TIMEOUT + 2.0):
+            self.get_logger().warn("Gripper timeout")
+            return False
         
         result = future.result()
         return result and result.ret == 0
 
+    def _gripper_sync(self, pos: float) -> bool:
+        """Synchronous gripper control during initialization."""
+        if not self.gripper_position_client.wait_for_service(timeout_sec=2.0):
+            return False
+        req = GripperMove.Request()
+        req.pos = float(pos)
+        req.wait = True
+        req.timeout = self.GRIPPER_TIMEOUT
+        future = self.gripper_position_client.call_async(req)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=self.GRIPPER_TIMEOUT + 2.0)
+        return future.result() and future.result().ret == 0
+
+    def _set_collision(self, level: int):
+        """Set collision sensitivity (0=off, 5=max)."""
+        if not self.set_collision_sensitivity_client.wait_for_service(timeout_sec=5.0):
+            return
+        req = SetInt16.Request()
+        req.data = level
+        future = self.set_collision_sensitivity_client.call_async(req)
+
+        self._wait_future(future, timeout=5.0)
+
 
 def main(args=None):
     rclpy.init(args=args)
-    
-    node = FoundationPoseGraspXarmApiContinuous()
-    
-    # Use MultiThreadedExecutor to allow concurrent callback execution
+    node = FoundationPoseGraspXarmApi()
     executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(node)
-    
     try:
         executor.spin()
     except KeyboardInterrupt:
-        pass
+        node.stop_requested = True
     finally:
         node.destroy_node()
         rclpy.shutdown()
