@@ -60,7 +60,7 @@ except ImportError:
 
 TARGET_FRAME = 'link_base'
 CAMERA_FRAME = 'camera_color_optical_frame'
-N_SAMPLES = 22
+N_SAMPLES = 25
 # Minimum required samples before publishing (allows some dropped frames)
 MIN_SAMPLES = 10
 
