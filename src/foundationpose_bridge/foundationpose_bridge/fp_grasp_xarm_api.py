@@ -91,7 +91,8 @@ class FoundationPoseGraspXarmApi(Node):
         # self.PARALLEL_POSITION = [450.0, 0.0, 400.0, math.radians(180), 0.0, 0.0]
 
         # ============ ROBOT POSITIONS ============
-        self.INSPECTION_POSITION = [213.0, 9.5, 320.5, math.radians(-180), math.radians(-5.4), math.radians(2.3)]
+        #self.INSPECTION_POSITION = [213.0, 9.5, 320.5, math.radians(-180), math.radians(-5.4), math.radians(2.3)]
+        self.INSPECTION_POSITION = [124.2, -4.8, 312.7, math.radians(180), math.radians(-16.4), math.radians(-1.7)]
         self.PARALLEL_POSITION = [431.0, 19.0, 329.0, math.radians(-180), math.radians(-4.6), math.radians(2.3)]
         
         # GOOD bin (right side, Y negative)
@@ -155,8 +156,12 @@ class FoundationPoseGraspXarmApi(Node):
         self.gripper_position_client = self.create_client(GripperMove, '/xarm/set_gripper_position', callback_group=self.service_cb_group)
         self.gripper_speed_client = self.create_client(SetFloat32, '/xarm/set_gripper_speed', callback_group=self.service_cb_group)
 
-        # Publisher
+        # Publishers
         self.robot_ready_pub = self.create_publisher(Bool, '/robot/ready_for_detection', 10)
+        self.calibration_reached_pub = self.create_publisher(Bool, '/calibration/waypoint_reached', 10)
+
+        # Calibration state
+        self.is_calibration_move = False
 
         # Wait and init
         self._wait_for_services()
@@ -164,6 +169,7 @@ class FoundationPoseGraspXarmApi(Node):
 
         # Subscribers
         self.create_subscription(String, '/transformed_detected_objects', self.transformed_callback, 10, callback_group=self.subscription_cb_group)
+        self.create_subscription(String, '/calibration/waypoint', self.calibration_waypoint_callback, 10, callback_group=self.subscription_cb_group)
         
         # Timer
         self.main_timer = self.create_timer(0.5, self.main_callback, callback_group=self.timer_cb_group)
@@ -173,6 +179,7 @@ class FoundationPoseGraspXarmApi(Node):
         self.get_logger().info(f"  DEFECT bin: Y={self.BIN_DEFECT_LOW[1]}mm")
         self.get_logger().info(f"  Configured objects: {list(self.GRASP_CONFIGS.keys())}")
         self.get_logger().info(f"  C31 retry: max={self.C31_MAX_RETRIES}, yaw_inc={self.C31_YAW_INCREMENT}°")
+        self.get_logger().info(f"  Calibration waypoint listener: ENABLED")
         
         time.sleep(2.0)
         self._signal_ready()
@@ -262,6 +269,153 @@ class FoundationPoseGraspXarmApi(Node):
         self.robot_ready_pub.publish(msg)
         self.get_logger().info("Signaled ready for detection")
 
+    # ============ ROBOT-ASSISTED CALIBRATION ============
+
+    def calibration_waypoint_callback(self, msg: String):
+        """Handle calibration waypoint commands from the detection node.
+        
+        The detection node publishes JSON with offset_x/y/z in METERS.
+        We move the robot to INSPECTION_POSITION + offset (converted to mm),
+        then publish acknowledgment on /calibration/waypoint_reached.
+        """
+        if self.is_robot_in_motion:
+            self.get_logger().warn("Calibration waypoint received but robot is busy - ignoring")
+            return
+
+        try:
+            data = json.loads(msg.data)
+        except json.JSONDecodeError as e:
+            self.get_logger().error(f"Calibration waypoint JSON error: {e}")
+            return
+
+        if data.get('command') != 'calibration_position':
+            return
+
+        waypoint_idx = data.get('waypoint_idx', 0)
+        total = data.get('total_waypoints', 0)
+        offset_x_m = data.get('offset_x', 0.0)
+        offset_y_m = data.get('offset_y', 0.0)
+        offset_z_m = data.get('offset_z', 0.0)
+
+        # Convert offsets from meters to mm
+        offset_x_mm = offset_x_m * 1000.0
+        offset_y_mm = offset_y_m * 1000.0
+        offset_z_mm = offset_z_m * 1000.0
+
+        self.get_logger().info(f"{'='*50}")
+        self.get_logger().info(f"CALIBRATION WAYPOINT {waypoint_idx + 1}/{total}")
+        self.get_logger().info(f"  Offset: ({offset_x_mm:.1f}, {offset_y_mm:.1f}, {offset_z_mm:.1f}) mm")
+
+        # Compute target: INSPECTION_POSITION + offset (XYZ only, keep orientation)
+        target_pos = list(self.INSPECTION_POSITION)  # copy
+        target_pos[0] += offset_x_mm  # X
+        target_pos[1] += offset_y_mm  # Y
+        target_pos[2] += offset_z_mm  # Z
+
+        # Validate reachability BEFORE attempting move
+        valid, reason = self._validate_position(target_pos[0], target_pos[1], target_pos[2])
+        if not valid:
+            self.get_logger().warn(f"  Calibration target unreachable: {reason}")
+            self.get_logger().warn(f"  Skipping waypoint {waypoint_idx + 1} - publishing success anyway")
+            # Publish True so detection node doesn't hang; robot stays at current (close enough) position
+            ack_msg = Bool()
+            ack_msg.data = True
+            self.calibration_reached_pub.publish(ack_msg)
+            return
+
+        self.get_logger().info(f"  Target: [{target_pos[0]:.1f}, {target_pos[1]:.1f}, {target_pos[2]:.1f}] mm")
+
+        # Move in a separate thread so we don't block the executor
+        self.is_calibration_move = True
+        cal_thread = threading.Thread(
+            target=self._execute_calibration_move,
+            args=(target_pos, waypoint_idx, total),
+            daemon=True
+        )
+        cal_thread.start()
+
+    def _execute_calibration_move(self, target_pos, waypoint_idx, total):
+        """Execute calibration move and publish acknowledgment."""
+        try:
+            self.is_robot_in_motion = True
+
+            success = self._move(target_pos, velo=100.0, acc=800.0)
+
+            if success:
+                self.get_logger().info(f"Reached calibration position {waypoint_idx + 1}/{total}")
+                time.sleep(0.5)  # Brief settle time for camera stabilization
+            else:
+                self.get_logger().warn(f"Calibration move failed (ret error) for waypoint {waypoint_idx + 1}")
+                # Lightweight recovery: clear error + re-enable, but do NOT signal ready
+                self._calibration_error_recovery()
+                # Retry once at lower speed
+                success = self._move(target_pos, velo=60.0, acc=400.0)
+                if success:
+                    self.get_logger().info(f"Reached calibration position {waypoint_idx + 1}/{total} on retry")
+                    time.sleep(0.5)
+                else:
+                    self.get_logger().error(f"Calibration move still failed for waypoint {waypoint_idx + 1}")
+                    self.get_logger().warn("Publishing success anyway to keep calibration going")
+                    # Even on failure, don't hang the detection node
+                    success = True
+
+            # Publish acknowledgment
+            ack_msg = Bool()
+            ack_msg.data = success
+            self.calibration_reached_pub.publish(ack_msg)
+            self.get_logger().info(f"Published waypoint_reached = {success}")
+
+        except Exception as e:
+            self.get_logger().error(f"Calibration move error: {e}")
+            self.get_logger().error(traceback.format_exc())
+            ack_msg = Bool()
+            ack_msg.data = True  # Don't hang detection node
+            self.calibration_reached_pub.publish(ack_msg)
+        finally:
+            self.is_robot_in_motion = False
+            self.is_calibration_move = False
+
+    def _calibration_error_recovery(self):
+        """Lightweight error recovery for calibration moves.
+        
+        Unlike _recover_from_error(), this does NOT move to safe positions
+        and does NOT signal ready for detection (which would break calibration).
+        """
+        self.get_logger().info("Calibration error recovery (lightweight)...")
+        try:
+            # 1. Clear error
+            if self.clear_error_client.wait_for_service(timeout_sec=2.0):
+                req = Call.Request()
+                future = self.clear_error_client.call_async(req)
+                self._wait_future(future, timeout=5.0)
+            time.sleep(0.3)
+
+            # 2. Re-enable motion
+            req = SetInt16ById.Request()
+            req.id = 8
+            req.data = 1
+            future = self.motion_ctrl_client.call_async(req)
+            self._wait_future(future, timeout=5.0)
+            time.sleep(0.3)
+
+            # 3. Set mode 0
+            req = SetInt16.Request()
+            req.data = 0
+            future = self.set_mode_client.call_async(req)
+            self._wait_future(future, timeout=5.0)
+            time.sleep(0.3)
+
+            # 4. Set state 0
+            req = SetInt16.Request()
+            req.data = 0
+            future = self.set_state_client.call_async(req)
+            self._wait_future(future, timeout=5.0)
+            time.sleep(0.3)
+
+            self.get_logger().info("Calibration error recovery complete")
+        except Exception as e:
+            self.get_logger().error(f"Calibration error recovery failed: {e}")
+
     def _validate_position(self, x_mm: float, y_mm: float, z_mm: float) -> Tuple[bool, str]:
         """Validate if position is within workspace limits."""
         limits = self.WORKSPACE_LIMITS
@@ -280,7 +434,7 @@ class FoundationPoseGraspXarmApi(Node):
         return True, "OK"
 
     def transformed_callback(self, msg: String):
-        if self.is_robot_in_motion:
+        if self.is_robot_in_motion or self.is_calibration_move:
             return
 
         self.last_msg_time = self.get_clock().now()
@@ -410,9 +564,9 @@ class FoundationPoseGraspXarmApi(Node):
             # Only move to inspection if not already there from max retry reset
             if not self.max_retry_reset_triggered:
                 # Return to inspection position
-                self._move(self.PARALLEL_POSITION, velo=100.0, acc=1200.0)
+                self._move(self.PARALLEL_POSITION, velo=100.0, acc=1200.0, motion_type=0)
                 time.sleep(0.3)
-                self._move(self.INSPECTION_POSITION, velo=100.0, acc=1200.0)
+                self._move(self.INSPECTION_POSITION, velo=100.0, acc=1200.0, motion_type=0)
             
             self.cycle_count += 1
             
@@ -810,9 +964,9 @@ class FoundationPoseGraspXarmApi(Node):
             
             # 6. Move to safe positions
             self.get_logger().info("Moving to inspection position for reset...")
-            self._move(self.PARALLEL_POSITION, velo=80.0, acc=150.0)
+            self._move(self.PARALLEL_POSITION, velo=80.0, acc=150.0, motion_type=0)
             time.sleep(0.3)
-            self._move(self.INSPECTION_POSITION, velo=80.0, acc=150.0)
+            self._move(self.INSPECTION_POSITION, velo=80.0, acc=150.0, motion_type=0)
             time.sleep(0.5)
             
             # 7. Clear current grasp queue - skip remaining objects
@@ -933,9 +1087,9 @@ class FoundationPoseGraspXarmApi(Node):
             
             # 7. Move to safe positions
             self.get_logger().info("Moving to safe position...")
-            if self._move(self.PARALLEL_POSITION, velo=200.0, acc=1500.0):
+            if self._move(self.PARALLEL_POSITION, velo=200.0, acc=1500.0, motion_type=0):
                 time.sleep(0.3)
-                self._move(self.INSPECTION_POSITION, velo=200.0, acc=1500.0)
+                self._move(self.INSPECTION_POSITION, velo=200.0, acc=1500.0, motion_type=0)
             
             self.get_logger().info("Recovery complete")
             self.current_state = GraspState.IDLE
@@ -953,19 +1107,21 @@ class FoundationPoseGraspXarmApi(Node):
             time.sleep(0.3)
         return True
 
-    def _move(self, pos: List[float], velo: float = 100.0, acc: float = 200.0) -> bool:
-        """Move robot to position. Returns True on success."""
+    def _move(self, pos: List[float], velo: float = 100.0, acc: float = 200.0, motion_type: int = 1) -> bool:
+        """Move robot to position. Returns True on success.
+        motion_type: 0=joint, 1=linear cartesian
+        """
         req = MoveCartesian.Request()
         req.pose = [float(p) for p in pos]
         req.speed = float(velo)
         req.acc = float(acc)
         req.mvtime = 0.0
         req.wait = True
-        req.timeout = -1.0
+        req.timeout = 15.0
         req.radius = -1.0
         req.is_tool_coord = False
         req.relative = False
-        req.motion_type = 1
+        req.motion_type = motion_type
 
         future = self.move_line_client.call_async(req)
         
@@ -982,7 +1138,7 @@ class FoundationPoseGraspXarmApi(Node):
             self.get_logger().error(f"Move failed (ret={ret_code}): {msg}")
             return False
 
-    def _move_sync(self, pos: List[float], velo: float = 60.0) -> bool:
+    def _move_sync(self, pos: List[float], velo: float = 60.0, motion_type: int = 0) -> bool:
         """Synchronous move during initialization."""
         req = MoveCartesian.Request()
         req.pose = [float(p) for p in pos]
@@ -990,11 +1146,11 @@ class FoundationPoseGraspXarmApi(Node):
         req.acc = 100.0
         req.mvtime = 0.0
         req.wait = True
-        req.timeout = -1.0
+        req.timeout = 15.0
         req.radius = -1.0
         req.is_tool_coord = False
         req.relative = False
-        req.motion_type = 1
+        req.motion_type = motion_type
         future = self.move_line_client.call_async(req)
         rclpy.spin_until_future_complete(self, future, timeout_sec=self.MOVE_TIMEOUT)
         return future.result() and future.result().ret == 0

@@ -61,6 +61,7 @@ except ImportError:
 TARGET_FRAME = 'link_base'
 CAMERA_FRAME = 'camera_color_optical_frame'
 N_SAMPLES = 25
+
 # Minimum required samples before publishing (allows some dropped frames)
 MIN_SAMPLES = 10
 
@@ -97,8 +98,9 @@ class DetObjectsToBase(Node):
 
         # ============ OBSERVATION DELAY ============
         # Wait for perception node to properly observe before collecting samples
-        # FIXED: Reduced from 2.5s to 0.3s to avoid race condition where FoundationPose stops publishing before we finish collecting samples
-        self.observation_delay_sec = 0.3  # Short delay for frame stabilization
+        # FIXED: Reduced from 2.5s to 0.3s to avoid race condition where FoundationPose
+        # stops publishing before we finish collecting samples
+        self.observation_delay_sec = 0.6  # Short delay for frame stabilization
         self.observation_start_time = None
         self.waiting_for_observation = False
         

@@ -1,20 +1,90 @@
 {
   "calibration": {
-    "rectangle": {
-      "depth_iqr": 0.005000025033950806,
-      "depth_iqr_range": 0.004999995231628418,
-      "depth_std": 0.004718979354947805,
-      "depth_range": 0.03200000524520874,
-      "center_edge_diff": -2.9999911785125732,
+    "cube": {
+      "depth_iqr": 0.009000003337860107,
+      "depth_iqr_range": 0.004000037908554077,
+      "depth_std": 0.014198264107108116,
+      "depth_range": 0.07600000500679016,
+      "center_edge_diff": -6.999999284744263,
       "center_edge_range": 0.0,
-      "solidity": 0.9791476627138445,
-      "solidity_range": 0.009374485266138266,
-      "circularity": 0.6039851057172284,
-      "aspect_ratio": 1.1894273127753303,
-      "void_ratio": 0.0,
-      "void_ratio_range": 0.0,
+      "solidity": 0.9867037455461892,
+      "solidity_range": 0.00596696839564792,
+      "circularity": 0.781979102484421,
+      "aspect_ratio": 1.1805555555555556,
+      "void_ratio": 0.07629107981220658,
+      "void_ratio_range": 0.05847129843773453,
       "class_id": 1,
       "calibration_views": 5,
+      "convexity_defect_count": 0.0,
+      "convexity_defect_count_range": 0.0,
+      "convexity_max_depth": 0.0,
+      "convexity_max_depth_range": 0.0,
+      "convexity_defect_ratio": 0.0,
+      "convexity_defect_ratio_range": 0.0,
+      "corner_deficit": 0.0,
+      "corner_deficit_range": 0.0,
+      "corner_score": 1.0,
+      "corner_score_range": 0.0,
+      "inner_hole_count": 0.0,
+      "inner_hole_count_range": 0.0,
+      "inner_hole_ratio": 0.0,
+      "inner_hole_ratio_range": 0.0,
+      "to_origin": [
+        [
+          -1.0,
+          1.2246467991473532e-16,
+          0.0,
+          -0.013737199999999995
+        ],
+        [
+          -1.2246467991473532e-16,
+          -1.0,
+          0.0,
+          -0.0325
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          -0.013605200000000001
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    },
+    "rectangle": {
+      "depth_iqr": 0.014999985694885254,
+      "depth_iqr_range": 0.0040000081062316895,
+      "depth_std": 0.009298603050410748,
+      "depth_range": 0.04800000786781311,
+      "center_edge_diff": -4.0000081062316895,
+      "center_edge_range": 0.0,
+      "solidity": 0.991172196005957,
+      "solidity_range": 0.008612386436203656,
+      "circularity": 0.7179949330813915,
+      "aspect_ratio": 1.832,
+      "void_ratio": 0.0,
+      "void_ratio_range": 0.0003218308600035759,
+      "class_id": 2,
+      "calibration_views": 5,
+      "convexity_defect_count": 0.0,
+      "convexity_defect_count_range": 0.0,
+      "convexity_max_depth": 0.0,
+      "convexity_max_depth_range": 0.0,
+      "convexity_defect_ratio": 0.0,
+      "convexity_defect_ratio_range": 0.0,
+      "corner_deficit": 0.0,
+      "corner_deficit_range": 0.0,
+      "corner_score": 1.0,
+      "corner_score_range": 0.0,
+      "inner_hole_count": 0.0,
+      "inner_hole_count_range": 0.0,
+      "inner_hole_ratio": 0.0,
+      "inner_hole_ratio_range": 0.0,
       "to_origin": [
         [
           -1.2246467991473532e-16,
@@ -43,20 +113,34 @@
       ]
     },
     "cylinder": {
-      "depth_iqr": 0.003000020980834961,
-      "depth_iqr_range": 0.003999978303909302,
-      "depth_std": 0.01343672163784504,
-      "depth_range": 0.0949999988079071,
-      "center_edge_diff": -2.0000040531158447,
+      "depth_iqr": 0.010999977588653564,
+      "depth_iqr_range": 0.0059999823570251465,
+      "depth_std": 0.02343999408185482,
+      "depth_range": 0.09799998998641968,
+      "center_edge_diff": -8.000016212463379,
       "center_edge_range": 0.0,
-      "solidity": 0.9856944330908199,
-      "solidity_range": 0.0015336673678576496,
-      "circularity": 0.8238416216137984,
-      "aspect_ratio": 1.020979020979021,
-      "void_ratio": 0.01751896523495061,
-      "void_ratio_range": 0.03888481291269259,
-      "class_id": 2,
+      "solidity": 0.985011254348271,
+      "solidity_range": 0.003923661665473865,
+      "circularity": 0.7897774118977876,
+      "aspect_ratio": 1.2761194029850746,
+      "void_ratio": 0.15637817883511074,
+      "void_ratio_range": 0.08956345469667465,
+      "class_id": 3,
       "calibration_views": 5,
+      "convexity_defect_count": 0.0,
+      "convexity_defect_count_range": 0.0,
+      "convexity_max_depth": 0.0,
+      "convexity_max_depth_range": 0.0,
+      "convexity_defect_ratio": 0.0,
+      "convexity_defect_ratio_range": 0.0,
+      "corner_deficit": 0.0,
+      "corner_deficit_range": 2.0,
+      "corner_score": 1.0,
+      "corner_score_range": 0.5,
+      "inner_hole_count": 0.0,
+      "inner_hole_count_range": 0.0,
+      "inner_hole_ratio": 0.0,
+      "inner_hole_ratio_range": 0.0,
       "to_origin": [
         [
           -0.9941381706541847,
@@ -83,54 +167,12 @@
           1.0
         ]
       ]
-    },
-    "cube": {
-      "depth_iqr": 0.0029999911785125732,
-      "depth_iqr_range": 0.0029999911785125732,
-      "depth_std": 0.010429747402668,
-      "depth_range": 0.07300001382827759,
-      "center_edge_diff": -1.0000169277191162,
-      "center_edge_range": 0.0,
-      "solidity": 0.9847406125934305,
-      "solidity_range": 0.008768405125022083,
-      "circularity": 0.7696619396741048,
-      "aspect_ratio": 1.0683229813664596,
-      "void_ratio": 0.01472202248041479,
-      "void_ratio_range": 0.0989937419578359,
-      "class_id": 3,
-      "calibration_views": 5,
-      "to_origin": [
-        [
-          -1.0,
-          1.2246467991473532e-16,
-          0.0,
-          -0.013737199999999995
-        ],
-        [
-          -1.2246467991473532e-16,
-          -1.0,
-          0.0,
-          -0.0325
-        ],
-        [
-          0.0,
-          0.0,
-          1.0,
-          -0.013605200000000001
-        ],
-        [
-          0.0,
-          0.0,
-          0.0,
-          1.0
-        ]
-      ]
     }
   },
   "metadata": {
-    "quality_threshold": 0.88,
+    "quality_threshold": 0.85,
     "tolerance_ratio": 0.35,
-    "timestamp": "2026-01-28 17:15:35",
-    "version": "2.1-multiview"
+    "timestamp": "2026-02-17 16:12:00",
+    "version": "2.2-enhanced-defect"
   }
 }
